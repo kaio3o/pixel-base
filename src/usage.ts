@@ -86,6 +86,50 @@ export function windowLabel(w: LimitWindow, fallback: string): string {
   return fallback
 }
 
+/** A window at or above these shares of its limit is shown as a warning / as nearly used up. */
+export const WARN_AT = 70
+export const HOT_AT = 90
+
+export type AlertLevel = '' | 'warn' | 'hot'
+
+export interface LimitAlert {
+  level: 'warn' | 'hot'
+  provider: string
+  /** "5h" or "Weekly". */
+  window: string
+  percent: number
+  /** "resets in 1h 20m", or '' when Orca did not say. */
+  reset: string
+  /** One line for the banner: "Claude 5h window: 93% used · resets in 1h 20m". */
+  text: string
+}
+
+/**
+ * The plan-limit windows that are running out, worst first. A window whose reset time has already
+ * passed is skipped: its percentage describes a period that is over.
+ */
+export function limitAlerts(data: LimitsData | null, now: number): LimitAlert[] {
+  const out: LimitAlert[] = []
+  for (const p of data?.providers ?? []) {
+    ;([p.session, p.weekly] as const).forEach((w, i) => {
+      if (!w || (w.resetsAt > 0 && w.resetsAt <= now)) return
+      const percent = Math.round(w.usedPercent)
+      if (percent < WARN_AT) return
+      const window = windowLabel(w, i === 0 ? 'Session' : 'Weekly')
+      const reset = formatReset(w.resetsAt, now)
+      const level = percent >= HOT_AT ? 'hot' : 'warn'
+      const what = percent >= 100 ? 'limit reached' : `${percent}% used`
+      out.push({ level, provider: providerName(p.provider), window, percent, reset, text: `${providerName(p.provider)} ${window} window: ${what}${reset ? ` · ${reset}` : ''}` })
+    })
+  }
+  return out.sort((a, b) => b.percent - a.percent)
+}
+
+/** The worst level among the alerts ('' when none). */
+export function alertLevel(alerts: LimitAlert[]): AlertLevel {
+  return alerts.some((a) => a.level === 'hot') ? 'hot' : alerts.length > 0 ? 'warn' : ''
+}
+
 /** 1.2k, 3.4M, 1.1B: short enough for a narrow panel. */
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0'
@@ -157,6 +201,13 @@ export function demoLimits(now: number): LimitsData {
         planType: 'team',
         session: { usedPercent: 16, windowMinutes: 300, resetsAt: now + (2 * 60 + 10) * 60000 },
         weekly: { usedPercent: 18, windowMinutes: 10080, resetsAt: now + ((2 * 24 + 22) * 60 + 5) * 60000 },
+        updatedAt: now
+      },
+      {
+        provider: 'codex',
+        planType: 'plus',
+        session: { usedPercent: 93, windowMinutes: 300, resetsAt: now + (1 * 60 + 20) * 60000 },
+        weekly: { usedPercent: 41, windowMinutes: 10080, resetsAt: now + ((4 * 24 + 3) * 60 + 30) * 60000 },
         updatedAt: now
       }
     ]

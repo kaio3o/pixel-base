@@ -6,8 +6,11 @@
 //
 // Safety rules (from the Pixel Base plan):
 //  - Every action goes through Orca's host API; nothing clicks, types or sends terminal input.
-//  - Only the two view-only actions below plus four read-only lists (workspaces, token usage, plan
-//    limits, what each agent's last run did) exist. Nothing here starts, stops or writes to an agent.
+//  - Only the two view-only actions below plus five read-only lists (workspaces, token usage, plan
+//    limits, what each agent's last run did, the history of finished runs) exist. Nothing here starts,
+//    stops or writes to an agent.
+//  - With storage:own the worker keeps the run counts and the history in its own private storage so a
+//    restart does not lose them: counts and times per run, never a name, path, command or output.
 //  - Plan limits come from Orca's own command-line tool (`orca account list --json`): no network
 //    request, no credentials read by this plugin. Its output also lists account emails, which are
 //    dropped here: only percentages, reset times and the plan name leave this file.
@@ -25,6 +28,8 @@ interface WorkerHost {
 
 interface WorkerApi {
   host: WorkerHost
+  /** The capability kinds the person approved (fixed when the worker starts). */
+  grantedCapabilities?: readonly string[]
   panels: { handle(name: string, handler: (input: Json | undefined) => unknown): unknown }
   hooks: { on(hook: string, handler: (event: unknown) => unknown): unknown }
   events: { on(event: string, handler: (payload: unknown) => void): unknown }
@@ -117,17 +122,29 @@ function windowOf(v: unknown): LimitWindow | null {
   return { usedPercent: Math.max(0, Math.min(100, w.usedPercent)), windowMinutes: finite(w.windowMinutes), resetsAt: finite(w.resetsAt) }
 }
 
-/** Keeps only the numbers the panel shows, for providers Orca could read (never emails or account ids). */
-export function limitsFrom(parsed: unknown): ProviderLimits[] | null {
+/** Orca marks a reading `error` (with a note such as "updates the next time Claude runs") yet keeps its numbers. */
+const STALE_MS = 6 * 3600 * 1000
+
+/**
+ * Keeps only the numbers the panel shows, for providers Orca could read (never emails or account ids).
+ * A provider Orca flags `error` is still used when it carries numbers that are recent and whose window
+ * has not reset: the numbers are Orca's own, and the card shows how old they are.
+ */
+export function limitsFrom(parsed: unknown, now: number = Date.now()): ProviderLimits[] | null {
   const rl = (parsed as { result?: { rateLimits?: Record<string, unknown> } } | null)?.result?.rateLimits
   if (!rl || typeof rl !== 'object') return null
   const out: ProviderLimits[] = []
   for (const [key, value] of Object.entries(rl)) {
     if (!value || typeof value !== 'object') continue
     const p = value as { status?: unknown; session?: unknown; weekly?: unknown; planType?: unknown; updatedAt?: unknown }
-    if (p.status !== 'ok') continue
-    const session = windowOf(p.session)
-    const weekly = windowOf(p.weekly)
+    let session = windowOf(p.session)
+    let weekly = windowOf(p.weekly)
+    if (p.status === 'error') {
+      const fresh = typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt) && now - p.updatedAt <= STALE_MS
+      const live = (w: LimitWindow | null): LimitWindow | null => (w && fresh && (w.resetsAt === 0 || w.resetsAt > now) ? w : null)
+      session = live(session)
+      weekly = live(weekly)
+    } else if (p.status !== 'ok') continue
     if (!session && !weekly) continue
     out.push({
       provider: key,
@@ -230,6 +247,49 @@ interface RunState {
   outcome: string
 }
 
+/**
+ * One finished run, as kept in the history (and, with `storage:own`, on disk): counts and times only.
+ * `k` is Orca's own terminal or session id for the agent; no name, path, command or output is in here.
+ */
+export interface HistoryRecord {
+  k: string
+  /** Epoch ms the run began and ended. */
+  s: number
+  d: number
+  /** Distinct files changed, distinct files read, tool calls. */
+  f: number
+  r: number
+  n: number
+  /** The last recognised test result of the run, or ''. */
+  t: 'pass' | 'fail' | ''
+  /** Orca's outcome for the run ('success', 'failure', ...), or ''. */
+  o: string
+}
+
+interface SavedRun {
+  key: string
+  edited: string[]
+  read: string[]
+  tools: number
+  test: TestResult
+  startedAt: number
+  doneAt: number
+  touchedAt: number
+  outcome: string
+}
+
+/** What is written to the plugin's own storage so a restarted worker can carry on. */
+export interface SavedState {
+  v: 1
+  history: HistoryRecord[]
+  runs: SavedRun[]
+}
+
+const HISTORY_MAX = 300
+const HISTORY_KEEP_MS = 14 * 24 * 3600 * 1000
+/** A saved set of file hashes is cut here so one huge run cannot make the saved state huge. */
+const SAVED_SET_MAX = 1000
+
 export interface RunSummary {
   key: string
   files: number
@@ -244,8 +304,116 @@ export interface RunSummary {
 const RUN_KEEP_MS = 20 * 60 * 1000
 const RUN_MAX = 60
 
+const SILENT = new Set(['cancellation', 'interruption', 'superseded'])
+
+function finiteNum(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
+}
+
+function hashes(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length <= 80).slice(0, SAVED_SET_MAX) : []
+}
+
 export class RunTracker {
   private readonly runs = new Map<string, RunState>()
+  /** Finished runs, oldest first (capped, and dropped after 14 days). */
+  private history: HistoryRecord[] = []
+
+  /** The finished runs worth listing, newest last. */
+  records(limit = 200): HistoryRecord[] {
+    return this.history.slice(-limit)
+  }
+
+  private log(key: string, run: RunState): void {
+    // A run seen only by its end (no start, nothing counted) says nothing; neither does a cancelled one.
+    if ((run.startedAt === 0 && run.tools === 0) || SILENT.has(run.outcome)) return
+    this.history.push({
+      k: key,
+      s: run.startedAt,
+      d: run.doneAt,
+      f: run.edited.size,
+      r: run.read.size,
+      n: run.tools,
+      t: run.test ?? '',
+      o: run.outcome
+    })
+    if (this.history.length > HISTORY_MAX) this.history.splice(0, this.history.length - HISTORY_MAX)
+  }
+
+  /** Everything needed to carry on after the worker restarts. */
+  exportState(now: number): SavedState {
+    this.history = this.history.filter((h) => now - h.d <= HISTORY_KEEP_MS)
+    const runs: SavedRun[] = []
+    for (const [key, r] of this.runs) {
+      if (now - r.touchedAt > RUN_KEEP_MS) continue
+      runs.push({
+        key,
+        edited: [...r.edited].slice(0, SAVED_SET_MAX),
+        read: [...r.read].slice(0, SAVED_SET_MAX),
+        tools: r.tools,
+        test: r.test,
+        startedAt: r.startedAt,
+        doneAt: r.doneAt,
+        touchedAt: r.touchedAt,
+        outcome: r.outcome
+      })
+    }
+    return { v: 1, history: this.history.slice(), runs }
+  }
+
+  /**
+   * Merges a saved state into this one (memory wins). Anything malformed is skipped, and runs that were
+   * last touched long ago are dropped: their agent is surely not in the same run any more.
+   */
+  restore(saved: unknown, now: number): void {
+    const s = asRecord(saved)
+    if (s.v !== 1) return
+    const seen = new Set(this.history.map((h) => `${h.k}|${h.d}`))
+    const merged = this.history.slice()
+    for (const item of Array.isArray(s.history) ? s.history.slice(-HISTORY_MAX) : []) {
+      const h = asRecord(item)
+      const rec: HistoryRecord = {
+        k: typeof h.k === 'string' ? h.k.slice(0, 80) : '',
+        s: finiteNum(h.s),
+        d: finiteNum(h.d),
+        f: finiteNum(h.f),
+        r: finiteNum(h.r),
+        n: finiteNum(h.n),
+        t: h.t === 'pass' || h.t === 'fail' ? h.t : '',
+        o: typeof h.o === 'string' ? h.o.slice(0, 24) : ''
+      }
+      if (!rec.k || rec.d === 0 || now - rec.d > HISTORY_KEEP_MS || seen.has(`${rec.k}|${rec.d}`)) continue
+      seen.add(`${rec.k}|${rec.d}`)
+      merged.push(rec)
+    }
+    merged.sort((a, b) => a.d - b.d)
+    this.history = merged.slice(-HISTORY_MAX)
+
+    const existing = [...this.runs.entries()]
+    const restored: Array<[string, RunState]> = []
+    for (const item of Array.isArray(s.runs) ? s.runs.slice(0, RUN_MAX) : []) {
+      const r = asRecord(item)
+      const key = typeof r.key === 'string' ? r.key.slice(0, 80) : ''
+      const touchedAt = finiteNum(r.touchedAt)
+      if (!key || this.runs.has(key) || touchedAt === 0 || now - touchedAt > RUN_KEEP_MS) continue
+      restored.push([
+        key,
+        {
+          edited: new Set(hashes(r.edited)),
+          read: new Set(hashes(r.read)),
+          tools: finiteNum(r.tools),
+          test: r.test === 'pass' || r.test === 'fail' ? r.test : null,
+          startedAt: finiteNum(r.startedAt),
+          doneAt: finiteNum(r.doneAt),
+          touchedAt,
+          outcome: typeof r.outcome === 'string' ? r.outcome.slice(0, 24) : ''
+        }
+      ])
+    }
+    restored.sort((a, b) => a[1].touchedAt - b[1].touchedAt)
+    this.runs.clear()
+    for (const [k, v] of [...restored, ...existing]) this.runs.set(k, v)
+  }
 
   private blank(now: number, startedAt: number): RunState {
     return { edited: new Set(), read: new Set(), tools: 0, test: null, startedAt, doneAt: 0, touchedAt: now, outcome: '' }
@@ -316,6 +484,7 @@ export class RunTracker {
         run.doneAt = now
         run.touchedAt = now
         run.outcome = outcome
+        this.log(key, run)
       }
     }
   }
@@ -335,8 +504,66 @@ export class RunTracker {
   }
 }
 
+const STATE_KEY = 'state.v1'
+const SAVE_EVERY_MS = 2000
+
+/** Writes the pending state to storage right now (set by `activate`, used by `deactivate`). */
+let flushNow: (() => Promise<void>) | null = null
+
+export async function deactivate(): Promise<void> {
+  await flushNow?.()
+  flushNow = null
+}
+
 export default function activate(orca: WorkerApi): void {
   const tracker = new RunTracker()
+
+  // --- keeping the runs across a worker restart (needs storage:own) ---------------------------------
+  // Orca may stop an idle worker and reload it when a file in a development folder changes; without
+  // this, the counts of a run in progress and the history would be lost each time. Only the counts
+  // described at RunTracker are written (never a path, command or output), and nothing leaves the machine.
+  let storage: 'loading' | 'ok' | 'off' = 'loading'
+  let dirty = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const flush = async (): Promise<void> => {
+    if (timer) clearTimeout(timer)
+    timer = undefined
+    if (storage !== 'ok' || !dirty) return
+    dirty = false
+    try {
+      await orca.host.call('storage.set', { key: STATE_KEY, value: tracker.exportState(Date.now()) as unknown as Json })
+    } catch (error) {
+      storage = 'off' // keep going from memory: the history just will not survive a restart
+      orca.log(`history: could not save (${(error as CodedError).code ?? 'error'})`)
+    }
+  }
+  flushNow = flush
+
+  const changed = (): void => {
+    dirty = true
+    if (storage === 'off' || timer) return
+    if (storage === 'ok') {
+      timer = setTimeout(() => void flush(), SAVE_EVERY_MS)
+      ;(timer as unknown as { unref?: () => void }).unref?.() // Node only: a pending save must not keep the process alive
+    }
+  }
+
+  void (async () => {
+    if (orca.grantedCapabilities && !orca.grantedCapabilities.includes('storage:own')) {
+      storage = 'off'
+      return
+    }
+    try {
+      const res = (await orca.host.call('storage.get', { key: STATE_KEY })) as { value?: unknown } | null
+      if (res && res.value != null) tracker.restore(res.value, Date.now())
+      storage = 'ok'
+      if (dirty) changed() // events that arrived while loading
+    } catch (error) {
+      storage = 'off'
+      orca.log(`history: storage is not available (${(error as CodedError).code ?? 'error'})`)
+    }
+  })()
 
   // Every finished tool call of an agent running in an Orca terminal. Observe only; it never throws.
   orca.hooks.on('agent.tool.after', (event) => {
@@ -344,6 +571,7 @@ export default function activate(orca: WorkerApi): void {
       const e = asRecord(event)
       if (typeof e.terminalId !== 'string' || !e.terminalId) return
       tracker.tool(e.terminalId, String(e.tool ?? ''), e.input, e.output, typeof e.callId === 'string' ? e.callId : '', Date.now())
+      changed()
     } catch {
       // a surprise in the payload must never disturb the agent
     }
@@ -358,6 +586,7 @@ export default function activate(orca: WorkerApi): void {
       const main = asRecord(e.mainAgent)
       const state = typeof main.state === 'string' ? main.state : String(e.state ?? '')
       tracker.status(key, state, typeof main.outcome === 'string' ? main.outcome : '', Date.now())
+      changed()
     } catch {
       // ignore
     }
@@ -365,6 +594,10 @@ export default function activate(orca: WorkerApi): void {
 
   // What each agent's latest run did, for the message above its character. Counts only.
   orca.panels.handle('pixel.runs', () => ({ runs: tracker.snapshot(Date.now()), now: Date.now() }))
+
+  // The finished runs (counts and times, newest last) for the profile card and the day's summary.
+  // `persisted` says whether they survive a restart of this worker (they need storage:own).
+  orca.panels.handle('pixel.history', () => ({ records: tracker.records(200), persisted: storage === 'ok', now: Date.now() }))
 
   // Plan limits (percent used and reset time of the 5-hour and weekly windows), as Orca's own
   // Usage panel shows them. Reported in-band as `available: false` + a reason when they cannot be read.

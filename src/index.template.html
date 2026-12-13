@@ -686,13 +686,261 @@
         background: #6b7388;
         display: inline-block;
       }
+      /* --- "needs you": a chip in the title bar and the list it opens --- */
+      #title {
+        z-index: 35; /* above the docks and the list, so the chip is never covered */
+      }
+      #title.has-needs small {
+        display: none;
+      }
+      /* In a narrow sidebar the chip takes the place of the name, so it fits left of the Usage dock. */
+      @media (max-width: 520px) {
+        #title.has-needs b {
+          display: none;
+        }
+      }
+      .needs {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 20px;
+        margin-left: 2px;
+        padding: 0 8px;
+        color: #ffb3b3;
+        background: rgba(255, 107, 107, 0.16);
+        border: 1px solid rgba(255, 107, 107, 0.55);
+        border-radius: 10px;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .needs[hidden] {
+        display: none;
+      }
+      .needs.waiting {
+        color: #ffe08a;
+        background: rgba(255, 210, 63, 0.14);
+        border-color: rgba(255, 210, 63, 0.5);
+      }
+      .needs:hover {
+        filter: brightness(1.25);
+      }
+      .needs:focus-visible {
+        outline: 2px solid var(--pb-accent);
+        outline-offset: 1px;
+      }
+      .needs i {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      .needs.pulse i {
+        animation: pb-pulse 1.2s ease-out 3;
+      }
+      @keyframes pb-pulse {
+        0% {
+          box-shadow: 0 0 0 0 rgba(255, 140, 120, 0.8);
+        }
+        100% {
+          box-shadow: 0 0 0 9px rgba(255, 140, 120, 0);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .needs.pulse i {
+          animation: none;
+        }
+      }
+      .needs-list {
+        position: absolute;
+        top: 44px;
+        left: 8px;
+        z-index: 30;
+        width: 262px;
+        max-width: calc(100% - 16px);
+        max-height: calc(100% - 100px);
+        overflow-y: auto;
+        padding: 2px 6px 6px;
+        background: rgba(13, 16, 24, 0.95);
+        border: 1px solid var(--pb-line);
+        border-radius: 8px;
+        scrollbar-width: thin;
+      }
+      .needs-list[hidden] {
+        display: none;
+      }
+      .needs-list ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .nrow {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        margin-top: 4px;
+      }
+      .nrow .nb {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        padding: 4px 6px;
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .nrow .nb:hover {
+        background: rgba(255, 255, 255, 0.12);
+      }
+      .nrow .nb:focus-visible,
+      .nrow .nf:focus-visible {
+        outline: 2px solid var(--pb-accent);
+        outline-offset: 1px;
+      }
+      .nrow .nt {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .nrow .nn {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+      }
+      .nrow .ns {
+        color: var(--pb-dim);
+        font-size: 11px;
+      }
+      .nrow .ns::before {
+        content: '';
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        margin-right: 5px;
+        border-radius: 50%;
+        background: var(--dot, #9aa3b8);
+      }
+      .nrow .nf {
+        flex: none;
+        height: 26px;
+        padding: 0 8px;
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.07);
+        border: 1px solid var(--pb-line);
+        border-radius: 6px;
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .nrow .nf:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.16);
+      }
+      .nrow .nf:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .needs-list .none {
+        padding: 8px 4px;
+        color: var(--pb-dim);
+        font-size: 11px;
+      }
+      /* --- plan-limit warning (the chip colour, and a banner when a window is nearly used up) --- */
+      .dock-count.warn {
+        color: #ffd23f;
+      }
+      .dock-count.hot {
+        color: #ff6b6b;
+        font-weight: 700;
+      }
+      .dock .alert {
+        margin: 6px 0 2px;
+        padding: 5px 7px;
+        border: 1px solid;
+        border-radius: 6px;
+        font-size: 11px;
+        line-height: 1.3;
+      }
+      .dock .alert.hot {
+        color: #ffb3b3;
+        background: rgba(255, 107, 107, 0.13);
+        border-color: rgba(255, 107, 107, 0.5);
+      }
+      .dock .alert b {
+        color: #ff8a8a;
+      }
+      /* --- the day's summary and an agent's recent runs --- */
+      .dock .today {
+        margin: 6px 4px 2px;
+        color: var(--pb-dim);
+        font-size: 11px;
+        line-height: 1.3;
+      }
+      .dock .today b {
+        color: var(--pb-fg);
+        letter-spacing: 0.06em;
+      }
+      #card .hist-title {
+        margin-top: 4px;
+        letter-spacing: 0.06em;
+      }
+      #card .hist {
+        max-width: 200px;
+        margin: 2px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+      #card .hist li {
+        display: flex;
+        gap: 6px;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        color: var(--pb-dim);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+      #card .hist .at {
+        flex: none;
+        font-variant-numeric: tabular-nums;
+      }
+      #card .hist .tx {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--pb-fg);
+      }
+      #card .hist .pass .tx {
+        color: #6df08a;
+      }
+      #card .hist .fail .tx {
+        color: #ff8a8a;
+      }
     </style>
   </head>
   <body>
     <div id="stage">
       <canvas id="view" aria-label="Isometric pixel-art office"></canvas>
       <div id="notes" role="status" aria-live="polite"></div>
-      <div id="title" class="chip"><b>PIXEL BASE</b> <small>virtual office</small></div>
+      <div id="title" class="chip">
+        <b>PIXEL BASE</b> <small>virtual office</small>
+        <button id="needs" class="needs" type="button" hidden aria-expanded="false" aria-controls="needsList"><i aria-hidden="true"></i><span id="needsText"></span></button>
+      </div>
+      <div id="needsList" class="needs-list" role="dialog" aria-label="Agents that need you" hidden>
+        <ul id="needsUl"></ul>
+      </div>
       <div id="status" class="chip"><i id="statusDot"></i><span id="statusText">Office</span></div>
       <div id="card" class="chip" hidden>
         <canvas id="avatar" width="54" height="90" aria-hidden="true"></canvas>
@@ -703,6 +951,8 @@
           <div class="dim"><span id="cdesk"></span></div>
           <div id="ckind" class="dim"></div>
           <div id="ctask" class="dim task"></div>
+          <div id="chistTitle" class="dim hist-title" hidden>RECENT RUNS</div>
+          <ul id="chist" class="hist" hidden></ul>
           <div class="look">
             <button id="lprev" aria-label="Previous look">&lsaquo;</button>
             <span id="clook"></span>
@@ -738,7 +988,10 @@
         <button class="dock-head" aria-expanded="true" aria-controls="actBody">
           <span>ACTIVITY</span><span id="count-activity" class="dock-count"></span><span class="chev" aria-hidden="true">&#9662;</span>
         </button>
-        <div id="actBody" class="dock-body"><ul id="actList"></ul></div>
+        <div id="actBody" class="dock-body">
+          <div id="todayLine" class="today" hidden></div>
+          <ul id="actList"></ul>
+        </div>
       </section>
       <div id="tools" class="chip" role="toolbar" aria-label="Camera">
         <button id="demo" title="Show simulated agents" aria-pressed="true">DEMO</button>

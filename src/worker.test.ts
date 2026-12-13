@@ -385,3 +385,194 @@ test('open workspace never swallows a permission error', async () => {
   assert.equal(error.code, 'capability_denied')
   await worker.deactivate()
 })
+
+// --- history of finished runs, and keeping runs across a worker restart --------------------------
+
+const CAPS_STORE = [...CAPS, 'storage:own']
+
+function finishedRun(t: InstanceType<typeof main.RunTracker>, key: string, at: number, files: number, outcome = 'success'): void {
+  t.status(key, 'working', '', at)
+  for (let i = 0; i < files; i++) t.tool(key, 'Edit', { file_path: `D:\\secret\\${key}-${i}.ts` }, {}, `c${i}`, at + 10 + i)
+  t.status(key, 'done', outcome, at + 1000)
+}
+
+test('a finished run is logged with counts and times only; cancelled runs and end-only runs are not', () => {
+  const t = new main.RunTracker()
+  finishedRun(t, 'term-1', 10_000, 3)
+  finishedRun(t, 'term-2', 20_000, 0, 'cancellation')
+  t.status('chat-1', 'done', 'success', 30_000) // seen only ending: nothing to say
+  t.status('term-3', 'working', '', 40_000) // still going: not history yet
+  assert.deepEqual(t.records(), [{ k: 'term-1', s: 10_000, d: 11_000, f: 3, r: 0, n: 3, t: '', o: 'success' }])
+  assert.equal(JSON.stringify(t.records()).includes('secret'), false)
+})
+
+test('the history keeps the newest 300 runs', () => {
+  const t = new main.RunTracker()
+  for (let i = 0; i < 320; i++) finishedRun(t, `t${i}`, 1000 + i * 5000, 1)
+  const all = t.records(1000)
+  assert.equal(all.length, 300)
+  assert.equal(all[0].k, 't20')
+  assert.equal(all[299].k, 't319')
+})
+
+test('saved state round-trips, drops what is stale or malformed, and never contains paths', () => {
+  const now = 10_000_000
+  const a = new main.RunTracker()
+  finishedRun(a, 'old', now - 15 * 24 * 3600 * 1000, 2) // older than 14 days
+  finishedRun(a, 'term-1', now - 60_000, 2)
+  a.status('term-2', 'working', '', now - 30_000)
+  a.tool('term-2', 'Edit', { file_path: 'D:\\secret\\x.ts' }, {}, 'c1', now - 20_000)
+  a.tool('term-2', 'Read', { file_path: 'D:\\secret\\y.ts' }, {}, 'c2', now - 10_000)
+  const saved = a.exportState(now)
+  assert.equal(JSON.stringify(saved).includes('secret'), false)
+
+  const b = new main.RunTracker()
+  b.restore(JSON.parse(JSON.stringify(saved)), now)
+  assert.deepEqual(
+    b.records().map((r) => r.k),
+    ['term-1']
+  ) // the 15-day-old run was dropped
+  const run = b.snapshot(now).find((r) => r.key === 'term-2')
+  assert.deepEqual([run?.files, run?.reads, run?.startedAt, run?.doneAt], [1, 1, now - 30_000, 0])
+  // the restored run carries on: the same file again is not counted twice, a new one is
+  b.tool('term-2', 'Edit', { file_path: 'D:\\secret\\x.ts' }, {}, 'c3', now - 5_000)
+  b.tool('term-2', 'Edit', { file_path: 'D:\\secret\\z.ts' }, {}, 'c4', now - 4_000)
+  assert.equal(b.snapshot(now).find((r) => r.key === 'term-2')?.files, 2)
+
+  // a run last touched more than 20 minutes ago is not resurrected; garbage is ignored, not thrown on
+  const c = new main.RunTracker()
+  c.restore(saved, now + 21 * 60_000)
+  assert.deepEqual(c.snapshot(now + 21 * 60_000), [])
+  assert.deepEqual(c.records().map((r) => r.k), ['term-1']) // history is kept for 14 days, a run in progress for 20 minutes
+  const d = new main.RunTracker()
+  d.restore('nonsense', now)
+  d.restore({ v: 1, history: [null, 5, { k: 7 }, { k: 'x', d: 'later' }], runs: [{ key: 'q', touchedAt: 'no' }, 3] }, now)
+  d.restore({ v: 2, history: [{ k: 'x', d: now }] }, now)
+  assert.deepEqual(d.records(), [])
+  assert.deepEqual(d.snapshot(now), [])
+})
+
+test('restoring never overwrites what the worker already knows, and does not repeat a run', () => {
+  const now = 5_000_000
+  const a = new main.RunTracker()
+  finishedRun(a, 'term-1', now - 60_000, 2)
+  const saved = a.exportState(now)
+  const b = new main.RunTracker()
+  b.status('term-1', 'working', '', now - 1000) // a newer run on the same terminal, seen before the restore finished
+  b.tool('term-1', 'Edit', { file_path: 'a.ts' }, {}, 'n1', now - 900)
+  b.restore(saved, now)
+  b.restore(saved, now) // restoring twice must not duplicate the history
+  assert.equal(b.records().length, 1)
+  const run = b.snapshot(now).find((r) => r.key === 'term-1')
+  assert.deepEqual([run?.files, run?.doneAt], [1, 0]) // the live run won over the saved, finished one
+})
+
+test('with storage:own the worker loads the saved runs, answers history and saves what it learns', async () => {
+  const now = Date.now()
+  const earlier = new main.RunTracker()
+  finishedRun(earlier, 'term-9', now - 120_000, 4)
+  earlier.status('term-1', 'working', '', now - 50_000)
+  earlier.tool('term-1', 'Edit', { file_path: 'a.ts' }, {}, 'c1', now - 40_000)
+  const written: Array<{ key: string; value: { history: Array<{ k: string }>; runs: Array<{ key: string }> } }> = []
+  const host = mockHost({
+    capabilities: CAPS_STORE,
+    results: {
+      'storage.get': () => ({ value: earlier.exportState(now) }),
+      'storage.set': (params: { key: string; value: { history: Array<{ k: string }>; runs: Array<{ key: string }> } }) => {
+        written.push(params)
+        return { ok: true }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 20)) // let the load finish
+  const loaded = (await worker.request('pixel.history')) as { records: Array<{ k: string; f: number }>; persisted: boolean }
+  assert.equal(loaded.persisted, true)
+  assert.deepEqual(
+    loaded.records.map((r) => [r.k, r.f]),
+    [['term-9', 4]]
+  )
+  // the run that was in progress when the worker stopped carries on and finishes with its earlier count
+  const base = { workspaceId: null, paneKey: 'pane-1', terminalId: 'term-1', receivedAt: Date.now() }
+  await worker.hooks.fire('agent.tool.after', { agent: 'claude', workspaceId: null, terminalId: 'term-1', tool: 'Edit', input: { file_path: 'b.ts' }, callId: 'c2' })
+  await worker.emit('agent.status.changed', { ...base, state: 'done', mainAgent: { state: 'done', outcome: 'success', stateStartedAt: Date.now() } })
+  const after = (await worker.request('pixel.history')) as { records: Array<{ k: string; f: number }> }
+  assert.deepEqual(
+    after.records.map((r) => [r.k, r.f]),
+    [
+      ['term-9', 4],
+      ['term-1', 2]
+    ]
+  )
+  await worker.deactivate() // the pending save is written now
+  assert.equal(written.length >= 1, true)
+  const last = written[written.length - 1]
+  assert.equal(last.key, 'state.v1')
+  assert.deepEqual(
+    last.value.history.map((h) => h.k),
+    ['term-9', 'term-1']
+  )
+  assert.deepEqual(host.refusals, [])
+})
+
+test('without storage:own nothing is stored, history still works from memory and says it is not kept', async () => {
+  const host = mockHost({ capabilities: CAPS })
+  const worker = await mountWorker(main, { host })
+  const base = { workspaceId: null, paneKey: 'pane-1', terminalId: 'term-1', receivedAt: Date.now() }
+  await worker.emit('agent.status.changed', { ...base, state: 'working', mainAgent: { state: 'working', stateStartedAt: Date.now() } })
+  await worker.hooks.fire('agent.tool.after', { agent: 'claude', workspaceId: null, terminalId: 'term-1', tool: 'Edit', input: { file_path: 'a.ts' }, callId: 'c1' })
+  await worker.emit('agent.status.changed', { ...base, state: 'done', mainAgent: { state: 'done', outcome: 'success', stateStartedAt: Date.now() } })
+  const out = (await worker.request('pixel.history')) as { records: Array<{ k: string; f: number }>; persisted: boolean }
+  assert.equal(out.persisted, false)
+  assert.deepEqual(
+    out.records.map((r) => [r.k, r.f]),
+    [['term-1', 1]]
+  )
+  assert.deepEqual(host.callsOf('storage.get'), [])
+  assert.deepEqual(host.callsOf('storage.set'), [])
+  assert.deepEqual(host.refusals, [])
+  await worker.deactivate()
+})
+
+test('if storage fails the worker keeps going from memory and logs only the error code', async () => {
+  const host = mockHost({
+    capabilities: CAPS_STORE,
+    results: {
+      'storage.get': () => {
+        throw hostError('action_failed', 'disk is on fire: D:\\secret\\path')
+      },
+      'storage.set': () => ({ ok: true })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 20))
+  const base = { workspaceId: null, paneKey: 'pane-1', terminalId: 'term-1', receivedAt: Date.now() }
+  await worker.emit('agent.status.changed', { ...base, state: 'working', mainAgent: { state: 'working', stateStartedAt: Date.now() } })
+  await worker.hooks.fire('agent.tool.after', { agent: 'claude', workspaceId: null, terminalId: 'term-1', tool: 'Edit', input: { file_path: 'a.ts' }, callId: 'c1' })
+  await worker.emit('agent.status.changed', { ...base, state: 'done', mainAgent: { state: 'done', outcome: 'success', stateStartedAt: Date.now() } })
+  const out = (await worker.request('pixel.history')) as { records: unknown[]; persisted: boolean }
+  assert.equal(out.persisted, false)
+  assert.equal(out.records.length, 1)
+  assert.equal(worker.logs.some((l) => l.includes('secret')), false)
+  assert.equal(worker.logs.some((l) => l.startsWith('history: storage is not available (action_failed)')), true)
+  await worker.deactivate()
+})
+
+test('a provider Orca flags as error still gives its numbers when they are recent and not reset', () => {
+  const now = 1_800_000_000_000
+  const win = (used: number, resetsInMin: number) => ({ usedPercent: used, windowMinutes: 300, resetsAt: now + resetsInMin * 60_000 })
+  const parsed = (status: string, updatedAgoMin: number, session: unknown, weekly: unknown) => ({
+    result: { rateLimits: { claude: { provider: 'claude', status, error: 'Claude usage updates the next time Claude runs', session, weekly, planType: 'team', updatedAt: now - updatedAgoMin * 60_000 } } }
+  })
+  // recent, windows still running: used
+  const a = main.limitsFrom(parsed('error', 15, win(2, 225), win(59, 865)), now)
+  assert.deepEqual(a?.map((p) => [p.provider, p.session?.usedPercent, p.weekly?.usedPercent]), [['claude', 2, 59]])
+  // the 5-hour window has already reset: only the weekly one is kept
+  const b = main.limitsFrom(parsed('error', 15, win(90, -5), win(59, 865)), now)
+  assert.deepEqual(b?.map((p) => [p.session, p.weekly?.usedPercent]), [[null, 59]])
+  // too old, or nothing left: the provider is left out
+  assert.deepEqual(main.limitsFrom(parsed('error', 7 * 60, win(2, 225), win(59, 865)), now), [])
+  assert.deepEqual(main.limitsFrom(parsed('error', 15, win(2, -1), null), now), [])
+  // a provider that is simply unavailable never counts, even with numbers
+  assert.deepEqual(main.limitsFrom(parsed('unavailable', 1, win(2, 225), win(59, 865)), now), [])
+})

@@ -1,12 +1,17 @@
 // Pixel Base - panel entry point.
 // Phase 3: isometric office + animated characters driven by simulated (demo) agents.
 
+import { NeedsChip } from './attention'
 import { bubbleFor, drawBubble, drawCharacter, LOOKS, STATUS_COLOR } from './character'
 import { DemoDirector } from './demo'
 import { Docks } from './docks'
 import type { AgentRow, WorkspaceRow } from './docks'
 import { AgentFeed } from './feed'
 import type { HostLike } from './feed'
+import { demoHistory, describeRun, loadHistory, recentFor, summarize, summaryText } from './history'
+import type { HistoryData } from './history'
+import { needsYou } from './needs'
+import type { NeedRow, NeedSource } from './needs'
 import { loadRuns, noteFor } from './notes'
 import type { RunInfo } from './notes'
 import { DEMO_USAGE, demoLimits, loadLimits, loadUsage } from './usage'
@@ -227,8 +232,10 @@ window.addEventListener('keydown', (e) => {
     autoFit = false
     view.step(-1)
   } else if (e.key === '0') fitView()
-  else if (e.key === 'Escape') select(null)
-  else return
+  else if (e.key === 'Escape') {
+    if (needsChip.open) needsChip.close()
+    else select(null)
+  } else return
   requestDraw()
 })
 
@@ -243,6 +250,8 @@ const cDesk = el<HTMLDivElement>('cdesk')
 const cKind = el<HTMLDivElement>('ckind')
 const cTask = el<HTMLDivElement>('ctask')
 const cLook = el<HTMLSpanElement>('clook')
+const cHistTitle = el<HTMLDivElement>('chistTitle')
+const cHist = el<HTMLUListElement>('chist')
 const avatarCtx = avatar.getContext('2d') as CanvasRenderingContext2D
 
 const STATUS_LABEL = {
@@ -281,9 +290,29 @@ function refreshCard(): void {
   const status = ch.info.status
   const d = ch.info.details
   const ageSec = d ? Math.max(0, Math.floor((Date.now() + clockOffset - d.since) / 1000)) : 0
-  const key = `${ch.info.name}|${status}|${ch.mode}|${roomAt(ch.gx, ch.gy).id}|${ch.lookId}|${d?.task ?? ''}|${d ? ageSec : ''}`
+  const recent = history ? recentFor(history.records, ch.info.id, 5) : []
+  const key = `${ch.info.name}|${status}|${ch.mode}|${roomAt(ch.gx, ch.gy).id}|${ch.lookId}|${d?.task ?? ''}|${d ? ageSec : ''}|${recent.map((r) => r.d).join(',')}`
   if (key !== cardKey) {
     cardKey = key
+    // The agent's last few finished runs (counts and times the worker kept; nothing else).
+    const nowMs = Date.now() + clockOffset
+    cHist.replaceChildren()
+    for (const r of recent) {
+      const line = describeRun(r, nowMs)
+      const li = document.createElement('li')
+      li.className = line.tone
+      const at = document.createElement('span')
+      at.className = 'at'
+      at.textContent = line.at
+      const tx = document.createElement('span')
+      tx.className = 'tx'
+      tx.textContent = line.text
+      li.append(at, tx)
+      li.title = `${line.at} · ${line.text}`
+      cHist.append(li)
+    }
+    cHist.hidden = recent.length === 0
+    cHistTitle.hidden = recent.length === 0
     cName.textContent = ch.info.name
     cStatus.textContent = STATUS_LABEL[status]
     cStatus.style.setProperty('--dot', STATUS_COLOR[status])
@@ -432,6 +461,27 @@ let limitsState: LimitsState = 'loading'
 let limitsReason = ''
 let usageBusy = false
 let usageTimer: ReturnType<typeof setInterval> | undefined
+/** What finished runs did (kept by the worker; simulated in demo mode). */
+let history: HistoryData | null = null
+let historyBusy = false
+let lastDoneSig = ''
+/** Demo only: when each simulated agent began needing the person (live agents carry Orca's own time). */
+const demoNeedSince = new Map<string, { status: string; t: number }>()
+
+const needsChip = new NeedsChip({
+  select: (id) => select(id),
+  focus: (row) => void focusFromNeeds(row)
+})
+
+async function focusFromNeeds(row: NeedRow): Promise<void> {
+  if (!row.terminalId) return
+  try {
+    const res = (await callWorker('pixel.focusTerminal', { terminalId: row.terminalId })) as { focused?: boolean }
+    toast(res.focused === false ? 'Orca could not move to that terminal.' : `Showing ${row.name}’s terminal in Orca.`, res.focused === false)
+  } catch (error) {
+    toast(explain(error), true)
+  }
+}
 
 const docks = new Docks(
   {
@@ -553,9 +603,55 @@ function refreshDocks(force = false): void {
   const workspaces: WorkspaceRow[] | null = live
     ? (feed?.workspaces ?? []).map((w) => ({ id: w.id, name: w.name, branch: w.branch, agents: views.filter((v) => v.workspaceId === w.id).length }))
     : null
+  const nowMs = Date.now() + clockOffset
   docks.renderAgents(rows, world.selectedId, workspaces, live)
-  docks.renderUsage({ data: usage, state: usageState }, { data: limits, state: limitsState, reason: limitsReason }, Date.now() + clockOffset)
+  docks.renderUsage({ data: usage, state: usageState }, { data: limits, state: limitsState, reason: limitsReason }, nowMs)
   docks.renderActivity(demoOn ? demo.activity : (feed?.activity ?? []), !demoOn)
+
+  // Who needs the person right now (Orca's own waiting/blocked states), and what today's runs add up to.
+  const sources: NeedSource[] = demoOn ? demoNeeds(nowMs) : views.map((v) => ({ key: v.key, name: v.name, kind: v.kind, raw: v.raw, since: v.since, terminalId: v.terminalId }))
+  needsChip.render(needsYou(sources, nowMs), !demoOn && !!host)
+  const text = history ? summaryText(summarize(history.records, nowMs)) : ''
+  const note =
+    'Finished runs since midnight, counted by Pixel Base from what Orca reports. A file changed in two runs counts twice.' +
+    (history && !history.persisted && !demoOn ? ' Kept in memory only: lost when Orca restarts the plugin.' : '')
+  docks.renderToday(text ? `${text}${demoOn ? ' · simulated' : ''}` : '', note)
+}
+
+/** The simulated agents that are blocked, with the time each began needing the person. */
+function demoNeeds(now: number): NeedSource[] {
+  const out: NeedSource[] = []
+  for (const ch of sim.chars.values()) {
+    const id = ch.info.id
+    if (ch.info.status !== 'blocked' && ch.info.status !== 'waiting') {
+      demoNeedSince.delete(id)
+      continue
+    }
+    const known = demoNeedSince.get(id)
+    const rec = known && known.status === ch.info.status ? known : { status: ch.info.status, t: now }
+    demoNeedSince.set(id, rec)
+    out.push({ key: id, name: ch.info.name, kind: 'demo', raw: ch.info.status, since: rec.t, terminalId: null })
+  }
+  return out
+}
+
+/** What finished runs did, from the worker (demo mode shows a labelled, simulated history). */
+async function refreshHistory(): Promise<void> {
+  if (demoOn) {
+    history = demoHistory(Date.now() + clockOffset)
+    return refreshDocks(true)
+  }
+  if (!host || historyBusy) return
+  historyBusy = true
+  try {
+    history = await loadHistory((name, input) => callWorker(name, input))
+  } catch {
+    // an older worker has no history: the profile card and the day's summary just stay empty
+  } finally {
+    historyBusy = false
+  }
+  refreshDocks(true)
+  kick()
 }
 
 // --- messages above heads: what an agent's last run did -----------------------------------------
@@ -577,6 +673,16 @@ async function refreshRuns(): Promise<void> {
   runsBusy = true
   try {
     runs = await loadRuns((name, input) => callWorker(name, input))
+    // A run that just finished is also new history: fetch it when the set of finished runs changes.
+    const sig = [...runs.values()]
+      .filter((r) => r.doneAt > 0)
+      .map((r) => `${r.key}:${r.doneAt}`)
+      .sort()
+      .join(',')
+    if (sig !== lastDoneSig) {
+      lastDoneSig = sig
+      void refreshHistory()
+    }
     kick()
   } catch {
     // no worker (an older Orca, or not running yet): there are simply no messages
@@ -756,6 +862,7 @@ async function startLive(h: HostLike): Promise<void> {
     if (!document.hidden && !demoOn) void refreshUsage()
   }, 60000)
   void refreshRuns()
+  void refreshHistory()
   clearInterval(runsTimer)
   runsTimer = setInterval(() => {
     if (!document.hidden && !demoOn) void refreshRuns()
@@ -769,13 +876,18 @@ function setDemo(on: boolean): void {
   card.hidden = true
   if (on) demo.start()
   else syncLive()
+  demoNeedSince.clear()
   if (!on) {
     usage = null
     usageState = 'loading'
     limits = null
     limitsState = 'loading'
+    history = null
+    lastDoneSig = ''
+    void refreshHistory()
   } else {
     runs = new Map()
+    history = demoHistory(Date.now() + clockOffset)
   }
   void refreshUsage()
   demoBtn.setAttribute('aria-pressed', String(on))
@@ -830,7 +942,16 @@ if (location.search.includes('debug')) {
     demo,
     refreshUsage,
     refreshRuns,
+    refreshHistory,
     runs: () => runs,
+    history: () => history,
+    needsChip,
+    /** Show these plan limits in the Usage dock (to look at the warning states). */
+    setLimits(data: LimitsData): void {
+      limits = data
+      limitsState = 'ok'
+      refreshDocks(true)
+    },
     select
   }
 }

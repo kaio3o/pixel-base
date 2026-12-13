@@ -4,7 +4,7 @@
 import { drawCharacter, LOOKS, STATUS_COLOR } from './character'
 import type { VisualStatus } from './character'
 import type { ActivityItem } from './feed'
-import { formatReset, formatTokens, kindLabel, providerName, windowLabel } from './usage'
+import { alertLevel, formatReset, formatTokens, kindLabel, limitAlerts, providerName, windowLabel } from './usage'
 import type { LimitsData, LimitsState, UsageData, UsageState } from './usage'
 
 export interface AgentRow {
@@ -81,6 +81,7 @@ export class Docks {
   private readonly dock: Record<DockName, HTMLElement>
   private readonly count: Record<DockName, HTMLElement>
   private readonly keys: Record<DockName, string> = { agents: '', usage: '', activity: '' }
+  private todayKey = ''
 
   constructor(
     private readonly handlers: DockHandlers,
@@ -179,8 +180,19 @@ export class Docks {
     // Header chip: the plan limits when Orca gave them (like Orca's own "5h 16% wk 18%"), else tokens.
     const first = limits.data?.providers[0]
     const planChip = first ? [first.session && `5h ${Math.round(first.session.usedPercent)}%`, first.weekly && `wk ${Math.round(first.weekly.usedPercent)}%`].filter(Boolean).join(' · ') : ''
-    this.count.usage.textContent = planChip || (ok ? `${formatTokens(data.today)} tokens today` : state === 'loading' ? '…' : '—')
-    this.count.usage.title = planChip ? 'Share of your plan limit used (5-hour and weekly windows)' : 'Tokens counted on this computer, not your plan limit'
+    // The chip turns amber from 70% and red from 90% of a window, so it warns even while the dock is folded;
+    // then it names the worst window instead of the first provider's two numbers.
+    const alerts = limitAlerts(limits.data, now)
+    const level = alertLevel(alerts)
+    const worst = alerts[0]
+    const chip = worst ? `${worst.provider} ${worst.window} ${worst.percent}%` : planChip
+    this.count.usage.textContent = chip || (ok ? `${formatTokens(data.today)} tokens today` : state === 'loading' ? '…' : '—')
+    this.count.usage.className = `dock-count${level ? ` ${level}` : ''}`
+    this.count.usage.title = alerts.length
+      ? alerts.map((a) => a.text).join('\n')
+      : planChip
+        ? 'Share of your plan limit used (5-hour and weekly windows)'
+        : 'Tokens counted on this computer, not your plan limit'
 
     // What the plan-limit cards say right now (resets count down, so they are part of the cache key).
     const cards = (limits.data?.providers ?? []).map((p) => ({
@@ -191,13 +203,20 @@ export class Docks {
       ),
       updated: p.updatedAt ? ago(p.updatedAt, now) : ''
     }))
-    const key = JSON.stringify([state, data, limits.state, limits.reason, cards])
+    const key = JSON.stringify([state, data, limits.state, limits.reason, cards, alerts.map((a) => a.text)])
     if (key === this.keys.usage) return
     this.keys.usage = key
 
     const body = document.getElementById('usageBody') as HTMLElement
     body.replaceChildren()
     if (state === 'demo' || limits.state === 'demo') html(body, 'p', 'tag', 'DEMO · simulated numbers')
+    // A window that is nearly used up gets a line of its own at the top (the chip above only changes colour).
+    for (const a of alerts.filter((x) => x.level === 'hot')) {
+      const box = html(body, 'div', 'alert hot')
+      box.setAttribute('role', 'alert')
+      html(box, 'b', undefined, a.percent >= 100 ? 'Limit reached. ' : 'Nearly used up. ')
+      box.appendChild(document.createTextNode(a.text))
+    }
 
     // --- plan limits: the share of the plan used and when each window resets ---
     html(body, 'div', 'sub', 'PLAN LIMITS')
@@ -276,6 +295,20 @@ export class Docks {
   }
 
   // --- ACTIVITY ------------------------------------------------------------------------------
+
+  /** The day's summary above the activity list ('' hides it). `note` is the hover text. */
+  renderToday(text: string, note: string): void {
+    const el = document.getElementById('todayLine') as HTMLElement
+    const key = `${text}|${note}`
+    if (key === this.todayKey) return
+    this.todayKey = key
+    el.replaceChildren()
+    el.hidden = !text
+    if (!text) return
+    html(el, 'b', undefined, 'TODAY ')
+    el.appendChild(document.createTextNode(text))
+    el.title = note
+  }
 
   renderActivity(items: ActivityItem[], live: boolean): void {
     this.count.activity.textContent = String(items.length)

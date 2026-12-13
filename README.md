@@ -12,7 +12,9 @@
 - **Your real agents.** Every agent Orca reports, from every workspace (bot homes such as a bot's folder included), is a character named after its workspace.
 - **Status you can read at a glance** (see the table below).
 - **Three foldable docks** around the office: **Agents** (every agent with its kind, state and task, plus your workspaces; click one to show it), **Usage** (your plan limits — percent used and time to reset for the 5-hour and weekly windows, as Orca's own Usage panel shows them — and tokens used today and over the last 7 days per agent kind) and **Activity** (the state changes Orca reported). In a narrow sidebar they start folded to a one-line header that still shows a count.
-- **A profile card** when you click a character: Orca's own state and how long it has lasted, the task, a choice of 14 looks (suit, hoodie, lab coat, sweater, safety vest; the look is only a costume, it says nothing about the agent), and two buttons: **Focus terminal** and **Open workspace**.
+- **A "needs you" chip** in the title bar: how many agents are waiting for you or blocked, longest first. Click it for the list; each row has a **Focus** button that shows that agent's terminal.
+- **A warning when a plan limit is nearly used up:** the Usage chip turns amber from 70% of a window and red from 90%, and the dock says how long until it resets.
+- **A profile card** when you click a character: Orca's own state and how long it has lasted, the task, the agent's last five finished runs, a choice of 14 looks (suit, hoodie, lab coat, sweater, safety vest; the look is only a costume, it says nothing about the agent), and two buttons: **Focus terminal** and **Open workspace**.
 - **No AI calls and no data collection.** Pixel Base only mirrors what Orca already knows.
 
 ![Profile card](docs/profile-card.png)
@@ -59,10 +61,11 @@ Pixel Base runs a small worker so it can focus terminals, which Orca only lets a
 | `agent:read` | Show your agents | Reads each agent's state, kind, title, task and terminal id, and listens for status changes. |
 | `workspace:write` | The buttons on the profile card and the workspace list | Calls `terminal.focus` (show an agent's terminal) and `workspace.open` (show a workspace). Nothing else. |
 | `history:read` | The Usage dock | Calls `agent.listSessions` and adds up each session's token count. Orca's answer also contains each session's title, which is often the start of your first message; the worker throws titles, workspaces and branches away and sends the panel only totals per agent kind. |
+| `storage:own` | Keep run counts across a restart | Writes one value (`state.v1`) to the plugin's own private storage: the counts and times of your last runs (see [Run history](#run-history)). Nothing else, and nothing leaves your computer. |
 
 The plugin also listens to two things Orca offers a worker without a capability of its own: the `agent.tool.after` hook (every finished tool call of an agent running in an Orca terminal; observe only) and the `agent.status.changed` event. They feed the message above a character's head (next section). The worker keeps only counts from them and never stores, logs or sends a path, a command or any output.
 
-The worker ([`src/worker.ts`](src/worker.ts)) contains six handlers: list workspaces, what each agent's last run did, read plan limits, add up token usage, focus a terminal and open a workspace. It never types into a terminal, never starts, stops or resumes an agent, and never changes a workspace. `workspace:write` allows more than that (for example renaming a workspace) but this plugin does not use it. Nothing is sent anywhere: the panel has no network access and the worker makes no requests. The code is short on purpose so you can read all of it.
+The worker ([`src/worker.ts`](src/worker.ts)) contains seven handlers: list workspaces, what each agent's last run did, the history of finished runs, read plan limits, add up token usage, focus a terminal and open a workspace. It never types into a terminal, never starts, stops or resumes an agent, and never changes a workspace. `workspace:write` allows more than that (for example renaming a workspace) but this plugin does not use it. Nothing is sent anywhere: the panel has no network access and the worker makes no requests. The code is short on purpose so you can read all of it.
 
 **One thing that is not a listed permission:** to read your plan limits the worker runs Orca's own command-line tool, `orca account list --json`, the same command you could type in a terminal. This works because a worker is a normal program on your computer, so it needs no capability and Orca's approval text does not list it. It is the only command Pixel Base runs (fixed arguments, no shell, 8 s timeout). Its answer also lists your agent accounts' emails; the worker throws all of that away and sends the panel only percentages, reset times and the plan name. Pixel Base does not read your Claude or Codex login and makes no request to any provider.
 
@@ -101,7 +104,22 @@ What it counts, and what it does not:
 - **Duration** is from the first time Pixel Base saw the agent start working to the time it finished; it is left out when Pixel Base did not see the start.
 - The card **never says what the agent said or did** beyond these counts.
 - It needs Orca's tool hook, which only covers **agents running in an Orca terminal** (Claude Code was checked; other agents may report different tool names and show no file count) and not agents on SSH or WSL hosts. Chat-mode agents get the quiet card (duration only) when Orca reports their start and end.
-- The counts live in the worker's memory. Orca may stop an idle worker, which forgets runs in progress; a run that was lost shows no card instead of a wrong one. In a development folder, any file change inside it makes Orca reload the worker, so keep test files out of it.
+- The counts of a run in progress are saved to the plugin's own storage every couple of seconds (`storage:own`), so a restart of the worker does not lose them: the run carries on and finishes with its earlier count. A run whose agent was last active more than 20 minutes ago is not picked up again. Without the permission the counts stay in memory, and a run lost to a restart shows no card instead of a wrong one. In a development folder, any file change inside it makes Orca reload the worker, so keep test files out of it.
+
+## Who needs you
+
+When an agent is waiting for you or blocked, a red or amber chip appears in the title bar: **2 need you**. Click it for the list, longest wait first (`blocked · 12m`, `waiting for you · 3m`). Click a row to show that character, or **Focus** to show its terminal in Orca. The dot pulses a few times when a new agent starts needing you.
+
+It uses only Orca's own `waiting` and `blocked` states and the time Orca says they began; nothing is guessed. **Focus** works for agents Orca reports a terminal for (Orca terminals, not chat-mode agents). In a narrow sidebar the chip takes the place of the name so it never hides behind the Usage dock.
+
+## Run history
+
+Every run that finishes is kept as one small record: which agent (Orca's terminal or session id), when it started and ended, how many files it changed and read, how many tool calls it made, the last test result Pixel Base could read, and Orca's outcome. The newest 300 records from the last 14 days are kept; cancelled and interrupted runs are not recorded.
+
+- The **profile card** lists the agent's last five runs: `14:32 Done · 5 files · ✓ tests · 1m`.
+- The **Activity dock** starts with today's total since local midnight: `TODAY 9 runs · 31 files · ✓ 7 ✗ 1`. Files are counted per run, so a file changed in two runs counts twice, and a one-line reply shorter than 3 seconds that read and changed nothing is not counted as a run.
+- With `storage:own` the records survive a restart of the worker (and of Orca). Without it they live in memory and the dock's tooltip says so.
+- A record holds **no agent name, path, command or output**: only the numbers above and Orca's own terminal or session id. It is stored in the plugin's private storage on your computer and never sent anywhere.
 
 ## Using it
 
@@ -117,6 +135,8 @@ The Usage dock has two separate parts. Do not mix them up: they measure differen
 **Plan limits** are the numbers on Orca's own Usage panel: for each signed-in agent account (Claude, Codex and the others Orca can read), the percent of the **5-hour** and **weekly** windows used and how long until each resets, plus the plan name. The header of the folded dock shows them as `5h 16% · wk 18%`. They come from `orca account list --json` (see above) and refresh every minute; Orca decides how often its own numbers update. If Orca's command-line tool cannot be found or does not answer, the dock says so instead of showing anything. It looks for `orca` next to the running Orca (and on `PATH`), and has only been checked on Windows.
 
 **Tokens used on this computer** come from Orca's Agent Session History: today (since local midnight, plus any session still running) and the last 7 days, for the 200 most recent sessions Orca returns. They are a count, not a share of your plan, and the figure may include cached tokens. A session's whole token count is counted in the period of its last activity, so a long session that ran across midnight lands entirely in the day it last moved. If Orca returns more than 200 sessions inside the week, the dock says the numbers are partial.
+
+**The warning.** A window used up to 70% or more shows amber, from 90% red. The chip in the dock's header then names the worst window (`Codex 5h 93%`) instead of the first account's two numbers, and the dock opens with a line such as *Nearly used up. Codex 5h window: 93% used · resets in 1h 20m*. A window whose reset time has already passed is ignored, because its percentage describes a period that is over. Orca sometimes marks an account `error` with the note "updates the next time Claude runs" while still giving its numbers; those are used when they are less than 6 hours old and their window has not reset, and the card shows how old they are.
 
 If the dock says it needs `history:read`, approve the permission in Orca and reload the plugin (plugins that were installed before this version are asked again when they update).
 
@@ -150,8 +170,10 @@ src/
   sim.ts       agent behaviour (sitting, walking, idling)   nav.ts   path finding
   feed.ts      reads agents from Orca (agents.list + events) and logs state changes
   docks.ts     the Agents, Usage and Activity docks
-  usage.ts     plan limit and token usage types, parsing and formatting
-  worker.ts    the plugin worker (list workspaces, plan limits, token usage, focus terminal, open workspace)
+  usage.ts     plan limit and token usage types, parsing, formatting and the limit warning
+  needs.ts     which agents need you (waiting or blocked), longest first   attention.ts  the title-bar chip and its list
+  history.ts   finished runs: the day's summary and an agent's recent runs
+  worker.ts    the plugin worker (workspaces, plan limits, token usage, run history, focus terminal, open workspace)
   rooms.ts     room, desk and hang-out layout
 ```
 

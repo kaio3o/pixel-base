@@ -290,19 +290,16 @@ function posterX(ctx: CanvasRenderingContext2D, a: number, b: number, color: str
   fillWallX(ctx, 0, a + 0.25, b - 0.25, 22, 25, shade(color, 1.35))
 }
 
+export const WHITEBOARD_RECT = { a: 13.4, b: 17.8, z0: 13, z1: 32 } as const
+
 function whiteboard(ctx: CanvasRenderingContext2D, a: number, b: number): void {
   fillWallY(ctx, 0, a, b, 13, 32, '#9aa3b5')
   fillWallY(ctx, 0, a + 0.1, b - 0.1, 14.5, 30.5, '#f6f8fc')
-  const lines: Array<[number, number, number, string]> = [
-    [0.4, 2.4, 27.5, '#e86d5a'],
-    [0.4, 3.4, 24.5, '#3d6fb4'],
-    [0.4, 2.8, 21.5, '#3d6fb4'],
-    [0.4, 1.8, 18.5, '#5cb85c'],
-    [2.8, 3.8, 27.5, '#f0ad4e']
-  ]
-  for (const [s, e, z, col] of lines) fillWallY(ctx, 0, a + s, a + e, z, z + 0.9, col)
-  fillWallY(ctx, 0, b - 1.0, b - 0.55, 25, 28.5, '#ffd23f')
-  fillWallY(ctx, 0, b - 0.5, b - 0.2, 19, 22.5, '#ff9ecb')
+  // 淡色欄位分隔線，動態彩色便條改由 World.compose() 即時繪製
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const x = a + 0.14 + (b - a - 0.28) * frac
+    fillWallY(ctx, 0, x, x + 0.04, 15.2, 29.8, '#dce2ee')
+  }
 }
 
 function drawWallDecor(ctx: CanvasRenderingContext2D): void {

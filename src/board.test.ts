@@ -1,0 +1,166 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState } from './board.ts'
+import { agentSessionsFrom, buildWorktreeSelectors, installedAgentsFrom, modelsFrom, projectsFrom } from './worker.ts'
+
+describe('任務白板核心邏輯', () => {
+  it('批次匯入 JSON：自動剝除 ```json 圍欄並預設放入 backlog', () => {
+    const raw = '```json\n[\n  {"id":"T-01","title":"建立驗證","agent":"Claude","depends_on":[],"target_files":["src/auth.ts"],"description":"補齊 JWT"}\n]\n```'
+    const res = parseBatchJson(raw, [])
+    assert.equal(res.error, undefined)
+    assert.equal(res.cards.length, 1)
+    assert.equal(res.cards[0].id, 'T-01')
+    assert.equal(res.cards[0].agent, 'claude')
+    assert.equal(res.cards[0].column, 'backlog')
+    assert.equal(res.cards[0].pickupState, 'idle')
+    assert.equal(res.cards[0].prompt, '補齊 JWT')
+    assert.deepEqual(res.cards[0].targetFiles, ['src/auth.ts'])
+  })
+
+  it('相依性防呆：前置未進入 done 時回傳阻塞清單', () => {
+    const { cards } = parseBatchJson(
+      JSON.stringify([
+        { id: 'A', title: '前置', agent: 'claude' },
+        { id: 'B', title: '後續', agent: 'codex', depends_on: ['A'] }
+      ]),
+      []
+    )
+    assert.deepEqual(getBlockingDeps(cards[1], cards), ['A'])
+    cards[0].column = 'done'
+    assert.deepEqual(getBlockingDeps(cards[1], cards), [])
+  })
+
+  it('路徑衝突偵測：ready 與 working 間精確或目錄重疊皆觸發警告', () => {
+    const { cards } = parseBatchJson(
+      JSON.stringify([
+        { id: 'A', title: '任務 A', target_files: ['src/api/auth.ts'] },
+        { id: 'B', title: '任務 B', target_files: ['./src/api'] },
+        { id: 'C', title: '任務 C', target_files: ['src/ui/button.ts'] }
+      ]),
+      []
+    )
+    cards[0].column = 'working'
+    cards[1].column = 'ready'
+    cards[2].column = 'ready'
+    const conflicts = getTargetFileConflicts(cards)
+    assert.equal(conflicts.has('A'), true)
+    assert.equal(conflicts.has('B'), true)
+    assert.equal(conflicts.has('C'), false)
+  })
+
+  it('最終 Prompt 自動附帶標題命名（開新對話）與 targetFiles 修改範圍限制', () => {
+    const { cards } = parseBatchJson(JSON.stringify([{ id: 'A', title: '修 bug', description: '修正登入', target_files: ['src/auth.ts'] }]), [])
+    const out = buildFinalPrompt(cards[0])
+    assert.match(out, /^【修 bug】\n修正登入/)
+    assert.match(out, /修改範圍限制/)
+    assert.match(out, /- src\/auth\.ts/)
+    // 若指定續聊既有對話，不再重複加上標題前綴
+    cards[0].targetSessionId = 'orca_session_id:abc'
+    const cont = buildFinalPrompt(cards[0])
+    assert.equal(cont.startsWith('修正登入'), true)
+  })
+
+  it('agentSessionsFrom 可解析 orca agent list --json 回傳的既有對話清單', () => {
+    const list = agentSessionsFrom({
+      result: {
+        agents: [
+          {
+            sessionId: 'orca_session_id:111',
+            title: '白板功能討論',
+            agent: 'claude',
+            workspaceId: 'ws-1',
+            workspaceName: 'board',
+            state: 'done',
+            surface: 'chat'
+          }
+        ]
+      }
+    })
+    assert.equal(list.length, 1)
+    assert.equal(list[0].sessionId, 'orca_session_id:111')
+    assert.equal(list[0].title, '白板功能討論')
+    assert.equal(list[0].kind, 'chat')
+  })
+
+  it('sanitizeBoardState 會將異常殘留的 walking_pickup 恢復為 pending_pickup', () => {
+    const restored = sanitizeBoardState({
+      version: 1,
+      cards: [{ id: 'X', title: '測', column: 'ready', pickupState: 'walking_pickup' }]
+    })
+    assert.equal(restored.cards[0].pickupState, 'pending_pickup')
+  })
+
+  it('批次匯入 JSON 若帶入 workspaceId / workspaceName，會標記為延續既有 Worktree', () => {
+    const res = parseBatchJson(
+      JSON.stringify([{ id: 'T-09', title: '延續開發', agent: 'codex', workspaceId: 'ws-123', workspaceName: 'board', branch: 'feat/board' }]),
+      []
+    )
+    assert.equal(res.cards[0].workspaceMode, 'existing')
+    assert.equal(res.cards[0].workspaceId, 'ws-123')
+    assert.equal(res.cards[0].workspaceName, 'board')
+    assert.equal(res.cards[0].branch, 'feat/board')
+  })
+
+  it('buildWorktreeSelectors 會依 kind 與 id 正確組裝 --worktree selector', () => {
+    assert.deepEqual(buildWorktreeSelectors('repo1::C:\\ws\\board', 'board', 'worktree', 'feat/board'), [
+      'id:repo1::C:\\ws\\board',
+      'name:board',
+      'branch:feat/board'
+    ])
+    assert.deepEqual(buildWorktreeSelectors('fld-123', 'my-folder', 'folder', ''), ['folder:fld-123', 'name:my-folder'])
+  })
+
+  it('installedAgentsFrom 可解析 orca agent installed --json 回傳的真實 Agent ID', () => {
+    const list = installedAgentsFrom({
+      result: {
+        agents: [
+          { id: 'claude', name: 'Claude Code', default: true },
+          { id: 'antigravity', displayName: 'Antigravity' },
+          { id: 'codex', name: 'Codex' }
+        ]
+      }
+    })
+    assert.deepEqual(list, [
+      { id: 'claude', label: 'Claude Code', isDefault: true },
+      { id: 'antigravity', label: 'Antigravity', isDefault: false },
+      { id: 'codex', label: 'Codex', isDefault: false }
+    ])
+  })
+
+  it('projectsFrom 可解析 orca project list --json 回傳的專案清單', () => {
+    const list = projectsFrom({
+      result: {
+        projects: [
+          { id: 'proj-1', name: 'pixel-base' },
+          { id: 'proj-2', displayName: 'orca-app' }
+        ]
+      }
+    })
+    assert.deepEqual(list, [
+      { id: 'proj-1', name: 'pixel-base' },
+      { id: 'proj-2', name: 'orca-app' }
+    ])
+  })
+
+  it('renderMarkdown 支援常用語法且正確轉義 HTML 防 XSS', () => {
+    const html = renderMarkdown('## 目標\n- [x] 完成 **API**\n- 檢查 `auth.ts` <script>alert(1)</script>')
+    assert.match(html, /<h2>目標<\/h2>/)
+    assert.match(html, /<strong>API<\/strong>/)
+    assert.match(html, /<code>auth\.ts<\/code>/)
+    assert.match(html, /&lt;script&gt;/)
+    assert.equal(html.includes('<script>'), false)
+  })
+
+  it('modelsFrom 可正確解析 CLI 模型與 effort 結構', () => {
+    const res = modelsFrom({
+      result: {
+        models: [
+          { id: 'claude-sonnet-4-6', efforts: ['low', 'medium', 'high'] },
+          { id: 'claude-opus-4-6' }
+        ]
+      }
+    })
+    assert.deepEqual(res.models, ['claude-sonnet-4-6', 'claude-opus-4-6'])
+    assert.deepEqual(res.efforts, ['low', 'medium', 'high'])
+  })
+})

@@ -6,7 +6,7 @@ declare module 'node:child_process' {
     file: string,
     args: readonly string[],
     options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean; env?: Record<string, string | undefined> },
-    callback: (error: (Error & { code?: string }) | null, stdout: string | Uint8Array) => void
+    callback: (error: (Error & { code?: string }) | null, stdout: string | Uint8Array, stderr?: string | Uint8Array) => void
   ): unknown
 }
 

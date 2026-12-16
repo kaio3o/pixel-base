@@ -1,11 +1,11 @@
 {
   "name": "pixel-base",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/chantawatthanyaphattharin/pixel-base.git"
+    "url": "git+https://github.com/kaio3o/pixel-base.git"
   },
   "type": "module",
   "description": "Pixel Base - an isometric pixel-art virtual office for AI agents (Orca plugin)",

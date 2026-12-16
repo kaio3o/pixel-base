@@ -2,12 +2,22 @@
 // Phase 3: isometric office + animated characters driven by simulated (demo) agents.
 
 import { NeedsChip } from './attention'
+import {
+  agentLabel,
+  buildFinalPrompt,
+  emptyBoard,
+  getBlockingDeps,
+  sanitizeBoardState,
+  slugifyWorktreeName
+} from './board'
+import type { BoardCard, BoardState, ReviewStatus } from './board'
+import { BoardOverlay } from './board-ui'
 import { bubbleFor, drawBubble, drawCharacter, LOOKS, STATUS_COLOR } from './character'
 import { DemoDirector } from './demo'
 import { Docks } from './docks'
 import type { AgentRow, WorkspaceRow } from './docks'
-import { AgentFeed } from './feed'
-import type { HostLike } from './feed'
+import { AgentFeed, pushActivity } from './feed'
+import type { HostLike, WorkspaceInfo } from './feed'
 import { demoHistory, describeRun, loadHistory, recentFor, summarize, summaryText } from './history'
 import type { HistoryData } from './history'
 import { needsYou } from './needs'
@@ -36,7 +46,6 @@ const canvas = el<HTMLCanvasElement>('view')
 const zoomLabel = el<HTMLSpanElement>('zoom')
 const statusText = el<HTMLSpanElement>('statusText')
 const statusDot = el<HTMLElement>('statusDot')
-const demoBtn = el<HTMLButtonElement>('demo')
 const ctx = canvas.getContext('2d')
 if (!ctx) throw new Error('2D canvas is not available')
 
@@ -153,7 +162,19 @@ canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId)
 })
 canvas.addEventListener('pointermove', (e) => {
-  if (!drag || drag.id !== e.pointerId) return
+  if (!drag || drag.id !== e.pointerId) {
+    // 滑鼠懸停在牆面白板時顯示指標與高光
+    const rect = canvas.getBoundingClientRect()
+    const wx = (e.clientX - rect.left - view.originX()) / view.zoom
+    const wy = (e.clientY - rect.top - view.originY()) / view.zoom
+    const overWb = !world.hitTest(wx, wy) && world.hitTestWhiteboard(wx, wy)
+    if (overWb !== world.whiteboardHover) {
+      world.whiteboardHover = overWb
+      canvas.classList.toggle('pointer', overWb)
+      kick()
+    }
+    return
+  }
   if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 4) {
     drag.moved = true
     canvas.classList.add('drag')
@@ -174,7 +195,15 @@ canvas.addEventListener('pointerup', (e) => {
     const rect = canvas.getBoundingClientRect()
     const wx = (e.clientX - rect.left - view.originX()) / view.zoom
     const wy = (e.clientY - rect.top - view.originY()) / view.zoom
-    select(world.hitTest(wx, wy))
+    const hitChar = world.hitTest(wx, wy)
+    if (hitChar) {
+      select(hitChar)
+    } else if (world.hitTestWhiteboard(wx, wy)) {
+      select(null)
+      boardUi.open()
+    } else {
+      select(null)
+    }
   }
 })
 canvas.addEventListener('pointercancel', () => {
@@ -225,6 +254,14 @@ bind('one', () => {
 })
 
 window.addEventListener('keydown', (e) => {
+  if (!logModal.hidden) {
+    if (e.key === 'Escape') logModal.hidden = true
+    return
+  }
+  if (boardUi.isOpen) {
+    if (e.key === 'Escape') boardUi.handleEscape()
+    return
+  }
   if (e.key === '+' || e.key === '=') {
     autoFit = false
     view.step(1)
@@ -337,22 +374,40 @@ function refreshCard(): void {
 const cActions = el<HTMLDivElement>('cactions')
 const cFocus = el<HTMLButtonElement>('cfocus')
 const cOpen = el<HTMLButtonElement>('copen')
+const cHide = el<HTMLButtonElement>('chide')
 const cMsg = el<HTMLDivElement>('cmsg')
+const restoreHiddenBtn = el<HTMLButtonElement>('restoreHidden')
 let msgTimer: ReturnType<typeof setTimeout> | undefined
+/** 使用者主動隱藏的 Agent ID（再次變為 working 或點「恢復已隱藏的人物」時恢復）。 */
+const hiddenCharIds = new Set<string>()
+
+function refreshHiddenBtn(): void {
+  const n = hiddenCharIds.size
+  restoreHiddenBtn.hidden = n === 0
+  if (n > 0) restoreHiddenBtn.textContent = `恢復已隱藏的人物 (${n})`
+}
+
+restoreHiddenBtn.addEventListener('click', () => {
+  hiddenCharIds.clear()
+  refreshHiddenBtn()
+  syncLive()
+  kick()
+})
 
 function showMessage(text: string, tone: 'ok' | 'error'): void {
   cMsg.textContent = text
   cMsg.dataset.tone = tone
   cMsg.hidden = false
+  if (tone === 'error') recordLog('error', '終端機/工作區', text)
   clearTimeout(msgTimer)
   msgTimer = setTimeout(() => (cMsg.hidden = true), 4500)
 }
 
 /** Ask this plugin's worker to act (Orca only lets workers focus terminals / open workspaces). */
-async function callWorker(name: string, input: unknown): Promise<unknown> {
+async function callWorker(name: string, input: unknown, timeoutMs = 8000): Promise<unknown> {
   if (!host) throw Object.assign(new Error('Not running inside Orca'), { code: 'unavailable' })
-  if (host.plugin?.request) return host.plugin.request(name, input, { timeoutMs: 8000 })
-  const res = (await host.host.call('plugin.request', { name, input, timeoutMs: 8000 })) as { output: unknown }
+  if (host.plugin?.request) return host.plugin.request(name, input, { timeoutMs })
+  const res = (await host.host.call('plugin.request', { name, input, timeoutMs })) as { output: unknown }
   return res.output
 }
 
@@ -361,7 +416,7 @@ function explain(error: unknown): string {
   switch (e.code) {
     case 'capability_denied':
     case 'consent_required':
-      return 'Pixel Base needs the workspace:write permission (approve it in Orca).'
+      return 'Pixel Base 需要相關權限（workspace:write / workspace:create / agent:launch），請在 Orca 外掛設定中核准。'
     case 'unknown_method':
       return 'The Pixel Base worker is not running yet (reload the plugin).'
     case 'not_permitted':
@@ -414,16 +469,30 @@ cOpen.addEventListener('click', () => {
   })
 })
 
-/** Buttons only exist for real Orca agents (never for demo characters). */
+cHide.addEventListener('click', () => {
+  const id = world.selectedId
+  if (!id) return
+  if (!id.startsWith('board-')) hiddenCharIds.add(id)
+  sim.remove(id)
+  select(null)
+  refreshHiddenBtn()
+  refreshDocks(true)
+  kick()
+})
+
+/** Buttons only exist for real Orca agents (臨時白板小人仍可點擊移除人物). */
 function refreshActions(): void {
   const ch = world.selectedId ? sim.chars.get(world.selectedId) : undefined
-  const live = !!ch?.info.details && !demoOn && !!host
-  cActions.hidden = !live
-  if (!live) return
-  const hasTerminal = !!ch?.info.details?.terminalId
+  if (!ch) {
+    cActions.hidden = true
+    return
+  }
+  const live = !!ch.info.details && !!host
+  cActions.hidden = false
+  const hasTerminal = live && !!ch.info.details?.terminalId
   cFocus.disabled = !hasTerminal
   cFocus.title = hasTerminal ? 'Show this agent’s terminal in Orca' : 'Orca did not report a terminal for this agent'
-  const canOpen = targetWorkspace() !== null
+  const canOpen = live && targetWorkspace() !== null
   cOpen.disabled = !canOpen
   cOpen.title = canOpen ? 'Show this agent’s workspace in Orca' : 'Orca has not reported the workspace yet'
 }
@@ -774,9 +843,67 @@ function syncLive(): void {
   if (!feed) return
   const now = Date.now() + clockOffset
   const seen = new Set<string>()
-  for (const v of feed.views(now)) {
+  const views = feed.views(now)
+
+  for (const v of views) {
     if (v.deskIndex < 0) continue
+    // 被使用者隱藏的人物若重新開始工作，自動解除隱藏
+    if (hiddenCharIds.has(v.key)) {
+      if (v.raw === 'working') {
+        hiddenCharIds.delete(v.key)
+        refreshHiddenBtn()
+      } else {
+        continue
+      }
+    }
     seen.add(v.key)
+
+    // 無縫原地交接：若這個新出現的 live Agent 正是某張剛啟動的 working 卡片的臨時小人，
+    // 直接沿用原本坐著的桌位與姿勢（sim.adopt），避免抵達座位後起身離座再重坐！
+    if (!sim.chars.has(v.key)) {
+      const pendingCard = boardState.cards.find((c) => {
+        if (c.column !== 'working' || !c.assignedCharId || !c.assignedCharId.startsWith('board-')) return false
+        if (!sim.chars.has(c.assignedCharId)) return false
+        if (c.terminalId && v.terminalId === c.terminalId) return true
+        if (c.sessionId && v.key === c.sessionId) return true
+        const refT = c.launchedAt ?? c.startedAt ?? 0
+        if (refT > 0 && v.since >= refT - 3000) {
+          const sameWs =
+            (c.workspaceId && v.workspaceId === c.workspaceId) ||
+            (c.workspaceName && v.workspaceName && v.workspaceName.toLowerCase() === c.workspaceName.toLowerCase())
+          if (sameWs && matchesAgentKind(v.kind, c.agent)) return true
+        }
+        return false
+      })
+      if (pendingCard && pendingCard.assignedCharId) {
+        const tempCh = sim.chars.get(pendingCard.assignedCharId)
+        if (tempCh) {
+          const deskIdx = DESKS.findIndex((d) => d.id === tempCh.desk.id)
+          if (deskIdx >= 0) feed.setDeskFor(v.key, deskIdx)
+          sim.adopt(pendingCard.assignedCharId, {
+            id: v.key,
+            name: v.name,
+            status: v.status,
+            deskId: tempCh.desk.id,
+            details: {
+              terminalId: v.terminalId,
+              workspaceId: v.workspaceId,
+              workspaceName: v.workspaceName,
+              kind: v.kind,
+              title: v.title,
+              task: v.task,
+              orcaState: v.raw,
+              since: v.since
+            }
+          })
+          pendingCard.assignedCharId = v.key
+          if (v.terminalId) pendingCard.terminalId = v.terminalId
+          launchingCards.delete(pendingCard.id)
+          continue
+        }
+      }
+    }
+
     sim.upsert({
       id: v.key,
       name: v.name,
@@ -796,19 +923,159 @@ function syncLive(): void {
   }
   for (const id of [...sim.chars.keys()]) {
     if (seen.has(id)) continue
+    const ch = sim.chars.get(id)
+    if (ch?.boardMission) continue // 正在進行白板領取/回報動畫的小人暫不移除
+    if (id.startsWith('board-')) {
+      const cardId = id.slice('board-'.length)
+      const activeCard = boardState.cards.find(
+        (c) =>
+          c.id === cardId &&
+          (launchingCards.has(c.id) || c.column === 'working' || (c.column === 'ready' && c.pickupState === 'walking_pickup')) &&
+          c.assignedCharId === id
+      )
+      if (activeCard) continue // 臨時小人尚未被 live agent 接手前先保留
+    }
     sim.remove(id)
     if (world.selectedId === id) select(null)
   }
+  syncBoardWithLive(now)
   updateStatus()
 }
 
-/** A short message in the status chip (e.g. after opening a workspace); the normal status returns after. */
+// --- 持久系統與錯誤紀錄面板（保留完整終端機/派工錯誤，不會幾秒就消失） -------------------
+
+interface LogEntry {
+  t: number
+  level: 'error' | 'warn' | 'info'
+  source: string
+  message: string
+}
+
+const LOG_LOCAL_KEY = 'pixel-base.logs.v1'
+const LOG_MAX = 100
+const logModal = el<HTMLDivElement>('logModal')
+const logListEl = el<HTMLDivElement>('logList')
+const logBadge = el<HTMLSpanElement>('logBadge')
+const boardLogBadge = el<HTMLSpanElement>('boardLogBadge')
+const logEntries: LogEntry[] = loadLogs()
+let unreadErrors = 0
+
+function loadLogs(): LogEntry[] {
+  try {
+    const raw = localStorage.getItem(LOG_LOCAL_KEY)
+    if (!raw) return []
+    const arr = JSON.parse(raw)
+    if (!Array.isArray(arr)) return []
+    return arr
+      .filter((x): x is LogEntry => Boolean(x && typeof x.t === 'number' && typeof x.message === 'string'))
+      .slice(0, LOG_MAX)
+  } catch {
+    return []
+  }
+}
+
+function saveLogs(): void {
+  try {
+    localStorage.setItem(LOG_LOCAL_KEY, JSON.stringify(logEntries.slice(0, LOG_MAX)))
+  } catch {
+    // ignore
+  }
+}
+
+function updateLogBadges(): void {
+  const show = unreadErrors > 0
+  const txt = unreadErrors > 99 ? '99+' : String(unreadErrors)
+  logBadge.hidden = !show
+  logBadge.textContent = txt
+  boardLogBadge.hidden = !show
+  boardLogBadge.textContent = txt
+}
+
+function recordLog(level: 'error' | 'warn' | 'info', source: string, message: string): void {
+  const entry: LogEntry = { t: Date.now(), level, source, message: message.trim() }
+  logEntries.unshift(entry)
+  if (logEntries.length > LOG_MAX) logEntries.length = LOG_MAX
+  saveLogs()
+  if (level === 'error' && logModal.hidden) {
+    unreadErrors++
+    updateLogBadges()
+  }
+  // 同步寫入 ACTIVITY dock，讓辦公室左下角也能即時看到錯誤紀錄
+  if (feed) {
+    const color = level === 'error' ? '#ff6b6b' : level === 'warn' ? '#ffd23f' : '#6df08a'
+    pushActivity(feed.activity, {
+      t: entry.t,
+      label: source.toUpperCase().slice(0, 9),
+      text: entry.message,
+      color
+    })
+    refreshDocks(true)
+  }
+  if (!logModal.hidden) renderLogs()
+}
+
+function renderLogs(): void {
+  logListEl.replaceChildren()
+  if (logEntries.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'b-dim'
+    empty.style.padding = '16px 8px'
+    empty.style.textAlign = 'center'
+    empty.textContent = '目前沒有錯誤或派工紀錄。'
+    logListEl.append(empty)
+    return
+  }
+  for (const item of logEntries) {
+    const row = document.createElement('div')
+    row.className = `log-item is-${item.level}`
+    const meta = document.createElement('div')
+    meta.className = 'log-meta'
+    const time = new Date(item.t).toLocaleTimeString()
+    const tag = item.level === 'error' ? '❌ 錯誤' : item.level === 'warn' ? '⚠️ 警告' : 'ℹ️ 資訊'
+    meta.textContent = `${time} · ${tag} · ${item.source}`
+    const msg = document.createElement('div')
+    msg.className = 'log-msg'
+    msg.textContent = item.message
+    row.append(meta, msg)
+    logListEl.append(row)
+  }
+}
+
+function openLogModal(): void {
+  unreadErrors = 0
+  updateLogBadges()
+  renderLogs()
+  logModal.hidden = false
+}
+
+el<HTMLButtonElement>('openLogs').addEventListener('click', openLogModal)
+el<HTMLButtonElement>('boardLogsBtn').addEventListener('click', openLogModal)
+el<HTMLButtonElement>('logClose').addEventListener('click', () => (logModal.hidden = true))
+el<HTMLButtonElement>('logClear').addEventListener('click', () => {
+  logEntries.length = 0
+  unreadErrors = 0
+  saveLogs()
+  updateLogBadges()
+  renderLogs()
+})
+el<HTMLButtonElement>('logCopy').addEventListener('click', () => {
+  const dump = logEntries
+    .map((e) => `[${new Date(e.t).toISOString()}] [${e.level.toUpperCase()}] [${e.source}] ${e.message}`)
+    .join('\n')
+  void navigator.clipboard?.writeText(dump).then(() => toast('已複製所有紀錄至剪貼簿。'))
+})
+logModal.addEventListener('click', (e) => {
+  if (e.target === logModal) logModal.hidden = true
+})
+
+/** A short message in the status chip (e.g. after opening a workspace); errors are also persisted to Logs. */
 let toastUntil = 0
 function toast(text: string, error = false): void {
   toastUntil = Date.now() + 3500
   statusText.textContent = text
   statusText.title = text
   statusDot.style.background = error ? '#ff6b6b' : '#6df08a'
+  if (error) recordLog('error', '系統', text)
   setTimeout(updateStatus, 3600)
 }
 
@@ -871,39 +1138,648 @@ async function startLive(h: HostLike): Promise<void> {
 
 function setDemo(on: boolean): void {
   demoOn = on
-  demo.stop() // also clears the simulation
+  demo.stop()
   world.selectedId = null
   card.hidden = true
-  if (on) demo.start()
-  else syncLive()
+  syncLive()
   demoNeedSince.clear()
-  if (!on) {
-    usage = null
-    usageState = 'loading'
-    limits = null
-    limitsState = 'loading'
-    history = null
-    lastDoneSig = ''
-    void refreshHistory()
-  } else {
-    runs = new Map()
-    history = demoHistory(Date.now() + clockOffset)
-  }
+  usage = null
+  usageState = 'loading'
+  limits = null
+  limitsState = 'loading'
+  history = null
+  lastDoneSig = ''
+  void refreshHistory()
   void refreshUsage()
-  demoBtn.setAttribute('aria-pressed', String(on))
-  demoBtn.classList.toggle('on', on)
   updateStatus()
   kick()
 }
-demoBtn.addEventListener('click', () => setDemo(!demoOn))
 
-// Inside Orca `window.orca` exists: show real agents. In a plain browser fall back to the demo.
+// --- 任務白板：持久化 (board.v1)、Worktree 預建、小人領任務與完成回報閉環 -------------------
+
+const BOARD_LOCAL_KEY = 'pixel-base.board.v1'
+const BOARD_TIMEOUT_MS = 45 * 60 * 1000
+let boardState: BoardState = loadLocalBoard()
+let boardSaveTimer: ReturnType<typeof setTimeout> | undefined
+const reviewingCards = new Set<string>()
+const launchingCards = new Set<string>()
+
+function loadLocalBoard(): BoardState {
+  try {
+    const raw = localStorage.getItem(BOARD_LOCAL_KEY)
+    if (raw) return sanitizeBoardState(JSON.parse(raw))
+  } catch {
+    // 忽略本機快取錯誤
+  }
+  return emptyBoard()
+}
+
+function saveBoard(): void {
+  boardState.updatedAt = Date.now()
+  world.boardCards = boardState.cards
+  if (boardUi.isOpen) boardUi.render()
+  kick()
+  try {
+    localStorage.setItem(BOARD_LOCAL_KEY, JSON.stringify(boardState))
+  } catch {
+    // 忽略 storage 配額錯誤
+  }
+  if (!host) return
+  clearTimeout(boardSaveTimer)
+  boardSaveTimer = setTimeout(() => {
+    void callWorker('pixel.board.set', { state: boardState }).catch(() => {
+      // 無 storage:own 權限時保留於 localStorage
+    })
+  }, 300)
+}
+
+async function hydrateBoardFromWorker(): Promise<void> {
+  if (!host) return
+  try {
+    const res = (await callWorker('pixel.board.get', {})) as { state?: unknown; persisted?: boolean }
+    if (res?.state) {
+      boardState = sanitizeBoardState(res.state)
+      world.boardCards = boardState.cards
+      boardUi.setCards(boardState.cards)
+      try {
+        localStorage.setItem(BOARD_LOCAL_KEY, JSON.stringify(boardState))
+      } catch {
+        // ignore
+      }
+      syncBoardWithLive(Date.now() + clockOffset)
+      kick()
+    }
+  } catch {
+    // 使用本機狀態
+  }
+}
+
+/** 步驟 A：卡片拖入 ready 時在背景先建立獨立 git worktree 與分支（若指定延續既有 Worktree 則直接沿用）。 */
+async function prepareCardWorktree(card: BoardCard): Promise<void> {
+  // 若指定延續既有 Worktree，嘗試依 workspaceName 補齊 workspaceId，並直接跳過新建流程
+  if (card.workspaceMode === 'existing') {
+    if (!card.workspaceId && card.workspaceName && feed?.workspaces) {
+      const hit = feed.workspaces.find((w) => w.name.toLowerCase() === card.workspaceName!.toLowerCase())
+      if (hit) {
+        card.workspaceId = hit.id
+        card.workspaceName = hit.name
+        card.branch = hit.branch ?? card.branch ?? null
+      }
+    }
+    if (card.workspaceId || demoOn || !host) {
+      card.pickupState = 'pending_pickup'
+      card.pickupError = undefined
+      saveBoard()
+      return
+    }
+  }
+  if (card.workspaceId || demoOn || !host) {
+    card.pickupState = 'pending_pickup'
+    card.pickupError = undefined
+    saveBoard()
+    return
+  }
+  card.pickupState = 'preparing'
+  card.pickupError = undefined
+  saveBoard()
+
+  try {
+    const name = slugifyWorktreeName(card)
+    const project = card.project ?? feed?.workspaces?.find((w) => w.project)?.project ?? ''
+    const res = (await callWorker(
+      'pixel.board.prepareWorktree',
+      {
+        name,
+        project,
+        agent: card.agent
+      },
+      30000
+    )) as { workspaceId?: string | null; workspaceName?: string | null; branch?: string | null }
+    if (card.column !== 'ready') return
+    card.workspaceId = res.workspaceId ?? card.workspaceId ?? null
+    card.workspaceName = res.workspaceName ?? name
+    card.branch = res.branch ?? card.branch ?? null
+    card.pickupState = 'pending_pickup'
+    card.pickupError = undefined
+    saveBoard()
+    if (!boardUi.isOpen) {
+      setTimeout(() => triggerPendingPickups(), 300)
+    }
+  } catch (error) {
+    if (card.column !== 'ready') return
+    // 預建失敗時仍標記為待領取，讓小人領取時走雙軌 fallback（若權限不足則顯示原因）
+    const msg = explain(error)
+    card.pickupState = 'pending_pickup'
+    card.pickupError = msg
+    recordLog('warn', card.id, `預建 Worktree 失敗（領取時將嘗試備援）：${msg}`)
+    boardUi.showNotice(`預建 Worktree 失敗（領取時將嘗試備援）：${msg}`, 'warn')
+    saveBoard()
+  }
+}
+
+function matchesAgentKind(actualKind: string | undefined, wantAgent: string): boolean {
+  const a = (actualKind ?? '').trim().toLowerCase()
+  const w = wantAgent.trim().toLowerCase()
+  if (!a || !w) return false
+  if (a === w || a.includes(w) || w.includes(a)) return true
+  if (w === 'agy' && a.includes('antigravity')) return true
+  if (w === 'antigravity' && a.includes('agy')) return true
+  return false
+}
+
+function pickCharForCard(card: BoardCard): string {
+  // 依「對話（Session）」決定用既有人物或新增人物：
+  // 1. 續聊既有對話（targetSessionId 有值）：優先找該對話對應的既有人物
+  if (card.targetSessionId) {
+    const existing =
+      sim.chars.get(card.targetSessionId) ??
+      [...sim.chars.values()].find((c) => !c.boardMission && c.info.id === card.targetSessionId)
+    if (existing && !existing.boardMission) {
+      hiddenCharIds.delete(existing.info.id)
+      refreshHiddenBtn()
+      return existing.info.id
+    }
+    // 該對話先前已休眠不在場上：在空桌以該 sessionId 建立人物，後續 syncLive 會直接無縫對應
+    const usedDesks = new Set([...sim.chars.values()].map((c) => c.desk.id))
+    const desk = DESKS.find((d) => !usedDesks.has(d.id)) ?? DESKS[DESKS.length - 1]
+    const label = (card.title || card.workspaceName || agentLabel(card.agent)).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 9) || agentLabel(card.agent).toUpperCase().slice(0, 9)
+    sim.upsert({
+      id: card.targetSessionId,
+      name: label,
+      status: 'idle',
+      deskId: desk.id
+    })
+    return card.targetSessionId
+  }
+
+  // 2. 開新對話（沒有 targetSessionId）：絕不搶佔既有對話的人，直接在空桌新增專屬小人
+  const usedDesks = new Set([...sim.chars.values()].map((c) => c.desk.id))
+  const desk = DESKS.find((d) => !usedDesks.has(d.id)) ?? DESKS[DESKS.length - 1]
+  const tempId = `board-${card.id}`
+  const label = (card.workspaceName || agentLabel(card.agent)).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 9) || agentLabel(card.agent).toUpperCase().slice(0, 9)
+  sim.upsert({
+    id: tempId,
+    name: label,
+    status: 'idle',
+    deskId: desk.id
+  })
+  return tempId
+}
+
+/** 步驟 B：關閉白板延遲 300ms 後，觸發對應小人走到白板 (15.75, 0.75) 領取任務並回座啟動 Agent。 */
+function triggerPendingPickups(): void {
+  if (boardUi.isOpen) return
+  const readyCards = boardState.cards.filter(
+    (c) => c.column === 'ready' && c.pickupState === 'pending_pickup' && getBlockingDeps(c, boardState.cards).length === 0
+  )
+  if (readyCards.length === 0) return
+
+  readyCards.forEach((card, idx) => {
+    setTimeout(() => {
+      if (boardUi.isOpen || card.column !== 'ready' || card.pickupState !== 'pending_pickup') return
+      const charId = pickCharForCard(card)
+      card.pickupState = 'walking_pickup'
+      card.assignedCharId = charId
+      saveBoard()
+
+      const ok = sim.sendToWhiteboard(
+        charId,
+        {
+          kind: 'pickup',
+          cardId: card.id,
+          onAtBoard: () => {
+            if (card.column !== 'ready') return
+            card.column = 'working'
+            card.pickupState = 'idle'
+            card.reviewStatus = null
+            card.startedAt = Date.now()
+            // 尚未真正啟動 Agent，清空舊 handle 與 launchedAt，避免走回座位期間誤判舊 session 為已完成
+            card.launchedAt = undefined
+            card.terminalId = null
+            card.sessionId = null
+            saveBoard()
+            toast(`${agentLabel(card.agent)} 已從白板領取任務，正走回座位啟動：${card.title}`)
+          },
+          onSeated: () => {
+            void launchCardAgent(card, charId)
+          }
+        },
+        1.5
+      )
+      if (ok) kick()
+    }, idx * 450)
+  })
+}
+
+async function launchCardAgent(card: BoardCard, charId: string): Promise<void> {
+  const prompt = buildFinalPrompt(card)
+  // 抵達座位後立刻保持工作坐姿，避免等待啟動期間轉為 idle 而起身離座
+  sim.setStatus(charId, 'working')
+  launchingCards.add(card.id)
+  kick()
+
+  if (!host) {
+    launchingCards.delete(card.id)
+    const msg = '目前未在 Orca 環境內，無法啟動 Agent。'
+    card.pickupError = msg
+    card.column = 'review'
+    card.reviewStatus = 'blocked'
+    if (charId.startsWith('board-')) sim.remove(charId)
+    saveBoard()
+    recordLog('error', card.id, msg)
+    toast(msg, true)
+    return
+  }
+
+  try {
+    const matchedWs = feed?.workspaces?.find(
+      (w) =>
+        (card.workspaceId && w.id === card.workspaceId) ||
+        (card.workspaceName && w.name.toLowerCase() === card.workspaceName.toLowerCase())
+    )
+    const res = (await callWorker(
+      'pixel.board.launchAgent',
+      {
+        workspaceId: card.workspaceId ?? matchedWs?.id ?? '',
+        workspaceName: card.workspaceName ?? matchedWs?.name ?? slugifyWorktreeName(card),
+        workspaceKind: matchedWs?.kind ?? '',
+        branch: card.branch ?? matchedWs?.branch ?? '',
+        name: slugifyWorktreeName(card),
+        project: card.project ?? matchedWs?.project ?? feed?.workspaces?.find((w) => w.project)?.project ?? '',
+        agent: card.agent,
+        model: card.model,
+        effort: card.effort,
+        targetSessionId: card.targetSessionId ?? '',
+        surface: card.surface ?? '',
+        prompt
+      },
+      32000
+    )) as {
+      workspaceId?: string | null
+      workspaceName?: string | null
+      branch?: string | null
+      terminalId?: string | null
+      sessionId?: string | null
+    }
+    card.workspaceId = res.workspaceId ?? card.workspaceId ?? null
+    card.workspaceName = res.workspaceName ?? card.workspaceName ?? null
+    card.branch = res.branch ?? card.branch ?? null
+    card.terminalId = res.terminalId ?? card.terminalId ?? null
+    card.sessionId = res.sessionId ?? card.sessionId ?? null
+    card.launchedAt = Date.now()
+    card.pickupError = undefined
+    saveBoard()
+    const okMsg = `已於 ${card.workspaceName || 'Worktree'} 啟動 ${agentLabel(card.agent)}${card.targetSessionId ? '（續聊既有對話）' : ''}`
+    recordLog('info', card.id, okMsg)
+    toast(okMsg)
+    feed?.scheduleRefresh()
+    // 超過 15 秒後若仍未收到新 session 交接，釋放 launchingCards 鎖
+    setTimeout(() => launchingCards.delete(card.id), 15000)
+  } catch (error) {
+    launchingCards.delete(card.id)
+    const msg = explain(error)
+    card.pickupError = msg
+    card.column = 'review'
+    card.reviewStatus = 'blocked'
+    if (charId.startsWith('board-')) sim.remove(charId)
+    saveBoard()
+    recordLog('error', card.id, `啟動 Agent 失敗：${msg}`)
+    toast(`啟動 Agent 失敗：${msg}`, true)
+  }
+}
+
+/** 步驟 C：任務結束或需確認/卡住時，小人走到白板將卡片移入 review 並顯示對應狀態徽章。 */
+function triggerCardReview(card: BoardCard, charId: string | null, status: ReviewStatus): void {
+  if (card.column !== 'working' || reviewingCards.has(card.id)) return
+  reviewingCards.add(card.id)
+  const commit = (): void => {
+    reviewingCards.delete(card.id)
+    if (card.column !== 'working') return
+    card.column = 'review'
+    card.reviewStatus = status
+    card.updatedAt = Date.now()
+    saveBoard()
+    const label = status === 'waiting' ? '需確認 ?' : status === 'blocked' ? '卡住 !' : status === 'timeout' ? '逾時 !' : '待驗收'
+    toast(`任務 ${card.id} 已移入待審核（${label}）`, status === 'blocked' || status === 'timeout')
+  }
+
+  const targetId = charId && sim.chars.has(charId) ? charId : card.assignedCharId && sim.chars.has(card.assignedCharId) ? card.assignedCharId : null
+  if (!targetId || boardUi.isOpen) {
+    commit()
+    return
+  }
+  const ok = sim.sendToWhiteboard(
+    targetId,
+    {
+      kind: 'review',
+      cardId: card.id,
+      onAtBoard: commit
+    },
+    1.0
+  )
+  if (ok) kick()
+  else commit()
+}
+
+/** 將 live Agent 狀態同步至白板上的 working 卡片（步驟 C 監聽與超時判斷）。 */
+function syncBoardWithLive(now: number): void {
+  if (demoOn || !feed) return
+  const views = feed.views(now)
+  let mutated = false
+  for (const card of boardState.cards) {
+    if (card.column !== 'working') continue
+    // 小人還在走回座位或 launchAgent 尚未完成前，不可誤判為已完成
+    if (!card.launchedAt) continue
+
+    const hasExactHandle = Boolean(card.terminalId || card.sessionId)
+    const match = hasExactHandle
+      ? views.find((v) => (card.terminalId && v.terminalId === card.terminalId) || (card.sessionId && v.key === card.sessionId))
+      : views.find(
+          (v) =>
+            v.since >= card.launchedAt! - 1500 &&
+            ((card.workspaceId && v.workspaceId === card.workspaceId) ||
+              (card.workspaceName && v.workspaceName && v.workspaceName.toLowerCase() === card.workspaceName.toLowerCase()))
+        )
+
+    if (match) {
+      if (!card.terminalId && match.terminalId) {
+        card.terminalId = match.terminalId
+        mutated = true
+      }
+      if (!card.workspaceId && match.workspaceId) {
+        card.workspaceId = match.workspaceId
+        mutated = true
+      }
+      if (card.assignedCharId !== match.key && sim.chars.has(match.key)) {
+        card.assignedCharId = match.key
+        mutated = true
+      }
+      const elapsed = now - card.launchedAt
+      if (elapsed > 3000 && match.since >= card.launchedAt - 1500 && (match.raw === 'done' || match.raw === 'waiting' || match.raw === 'blocked')) {
+        triggerCardReview(card, match.key, match.raw)
+      }
+    } else if (now - card.launchedAt > BOARD_TIMEOUT_MS) {
+      triggerCardReview(card, card.assignedCharId ?? null, 'timeout')
+    }
+  }
+  if (mutated) saveBoard()
+}
+
+const boardUi = new BoardOverlay({
+  onClose: () => {
+    setTimeout(() => triggerPendingPickups(), 300)
+  },
+  onChange: () => {
+    saveBoard()
+  },
+  onMoveToReady: (card) => {
+    void prepareCardWorktree(card)
+  },
+  onFocusTerminal: (terminalId) => {
+    void (async () => {
+      try {
+        const res = (await callWorker('pixel.focusTerminal', { terminalId })) as { focused?: boolean }
+        const msg = res.focused === false ? 'Orca 無法切換至該終端機。' : '已聚焦至任務終端機。'
+        boardUi.showNotice(msg, res.focused === false ? 'warn' : 'info')
+      } catch (error) {
+        const msg = explain(error)
+        recordLog('error', '終端機', msg)
+        boardUi.showNotice(msg, 'error')
+      }
+    })()
+  },
+  onOpenWorkspace: (workspaceId, name, branch) => {
+    void (async () => {
+      try {
+        await callWorker('pixel.openWorkspace', { workspaceId, name, branch })
+        boardUi.showNotice(`已開啟工作區 ${name || workspaceId}。`, 'info')
+      } catch (error) {
+        const msg = explain(error)
+        recordLog('error', '工作區', msg)
+        boardUi.showNotice(msg, 'error')
+      }
+    })()
+  },
+  onSendInstruction: async (card, text) => {
+    const sessionId = card.sessionId || card.targetSessionId || ''
+    if (!sessionId) {
+      boardUi.showNotice('此任務尚無可傳送的 Chat Session ID（終端機 Agent 請直接聚焦終端機輸入）。', 'warn')
+      return false
+    }
+    if (demoOn || !host) {
+      boardUi.showNotice(`[Demo] 已傳送補充指令至 ${card.id}：${text.slice(0, 40)}`, 'info')
+      return true
+    }
+    try {
+      await callWorker('pixel.board.sendInstruction', { sessionId, text }, 28000)
+      boardUi.showNotice(`已透過 orca agent send 傳送補充指令至 ${card.id}。`, 'info')
+      return true
+    } catch (error) {
+      boardUi.showNotice(`傳送補充指令失敗：${explain(error)}`, 'error')
+      return false
+    }
+  },
+  onCancelTask: async (card, removeWorktree) => {
+    reviewingCards.delete(card.id)
+    const ch = card.assignedCharId ? sim.chars.get(card.assignedCharId) : undefined
+    if (ch) {
+      if (ch.info.id.startsWith('board-')) sim.remove(ch.info.id)
+      else {
+        ch.boardMission = null
+        ch.boardBubble = null
+      }
+    }
+    if (removeWorktree && !demoOn && host && (card.workspaceId || card.workspaceName)) {
+      try {
+        const matchedWs = feed?.workspaces?.find(
+          (w) =>
+            (card.workspaceId && w.id === card.workspaceId) ||
+            (card.workspaceName && w.name.toLowerCase() === card.workspaceName.toLowerCase())
+        )
+        await callWorker(
+          'pixel.board.cancelTask',
+          {
+            removeWorktree: true,
+            workspaceId: card.workspaceId ?? matchedWs?.id ?? '',
+            workspaceName: card.workspaceName ?? matchedWs?.name ?? '',
+            workspaceKind: matchedWs?.kind ?? '',
+            branch: card.branch ?? matchedWs?.branch ?? ''
+          },
+          24000
+        )
+      } catch (error) {
+        boardUi.showNotice(`清理 Worktree 失敗：${explain(error)}`, 'error')
+        return false
+      }
+    }
+    card.column = 'backlog'
+    card.pickupState = 'idle'
+    card.pickupError = undefined
+    card.reviewStatus = null
+    card.terminalId = null
+    card.sessionId = null
+    card.assignedCharId = null
+    card.startedAt = undefined
+    card.launchedAt = undefined
+    if (removeWorktree) {
+      card.workspaceMode = 'auto'
+      card.workspaceId = null
+      card.workspaceName = null
+      card.branch = null
+      card.targetSessionId = null
+    }
+    card.updatedAt = Date.now()
+    saveBoard()
+    boardUi.showNotice(
+      removeWorktree ? `已取消任務 ${card.id} 並清理對應 Worktree，卡片已退回待命區。` : `已取消任務 ${card.id}（保留 Worktree），卡片已退回待命區。`,
+      'info'
+    )
+    return true
+  },
+  onRejectReview: (card, feedback) => {
+    reviewingCards.delete(card.id)
+    if (feedback) {
+      card.prompt = card.prompt ? `${card.prompt.trim()}\n\n【審核退回修改意見】\n${feedback}` : feedback
+    }
+    if (card.workspaceId || card.workspaceName) {
+      card.workspaceMode = 'existing'
+    }
+    card.targetSessionId = card.targetSessionId || card.sessionId || null
+    card.column = 'ready'
+    card.pickupState = 'pending_pickup'
+    card.pickupError = undefined
+    card.reviewStatus = null
+    card.terminalId = null
+    card.launchedAt = undefined
+    card.updatedAt = Date.now()
+    saveBoard()
+    boardUi.showNotice(`任務 ${card.id} 已退回開始區（沿用原 Worktree/Session），返回辦公室後將重新派工。`, 'info')
+  },
+  fetchProjects: async () => {
+    if (demoOn || !host) {
+      return [
+        { id: 'pixel-base', name: 'pixel-base' },
+        { id: 'orca', name: 'orca' }
+      ]
+    }
+    try {
+      const res = (await callWorker('pixel.listProjects', {}, 12000)) as {
+        projects?: Array<{ id: string; name: string }>
+      }
+      if (Array.isArray(res?.projects) && res.projects.length > 0) return res.projects
+    } catch {
+      // 失敗時退回由 workspaces 彙整
+    }
+    const seen = new Set<string>()
+    const out: Array<{ id: string; name: string }> = []
+    for (const w of feed?.workspaces ?? []) {
+      const p = w.project?.trim()
+      if (!p || seen.has(p)) continue
+      seen.add(p)
+      out.push({ id: p, name: p })
+    }
+    return out
+  },
+  fetchAgents: async () => {
+    if (demoOn || !host) return []
+    try {
+      const res = (await callWorker('pixel.listAgents', {}, 12000)) as {
+        agents?: Array<{ id: string; label: string; isDefault?: boolean }>
+      }
+      return Array.isArray(res?.agents) ? res.agents : []
+    } catch {
+      return []
+    }
+  },
+  fetchModels: async (agent) => {
+    if (demoOn || !host) return { models: [], efforts: [] }
+    try {
+      const res = (await callWorker('pixel.listModels', { agent }, 22000)) as {
+        models?: string[]
+        efforts?: string[]
+        reason?: string
+      }
+      return { models: res.models ?? [], efforts: res.efforts ?? [], reason: res.reason }
+    } catch (error) {
+      return { models: [], efforts: [], reason: explain(error) }
+    }
+  },
+  fetchWorkspaces: async (): Promise<WorkspaceInfo[]> => {
+    if (demoOn || !host) {
+      return [
+        { id: 'demo-ws-main', name: 'pixel-base', kind: 'worktree', branch: 'main' },
+        { id: 'demo-ws-board', name: 'board', kind: 'worktree', branch: 'feat/board' },
+        { id: 'demo-ws-api', name: 'auth-refactor', kind: 'worktree', branch: 'feat/auth-refactor' }
+      ]
+    }
+    try {
+      const res = (await callWorker('pixel.listWorkspaces', {})) as { workspaces?: WorkspaceInfo[] }
+      if (Array.isArray(res?.workspaces)) return res.workspaces
+    } catch {
+      // 失敗時退回 feed 快取
+    }
+    return feed?.workspaces ?? []
+  },
+  fetchSessions: async (ws) => {
+    if (demoOn || !host) {
+      return [
+        {
+          sessionId: 'orca_session_id:demo-chat-1',
+          terminalId: null,
+          title: '白板 UI 樣式微調',
+          agent: 'claude',
+          workspaceId: 'demo-ws-board',
+          workspaceName: 'board',
+          state: 'done',
+          kind: 'chat'
+        },
+        {
+          sessionId: 'orca_session_id:demo-chat-2',
+          terminalId: null,
+          title: '實作 JWT 驗證中介層',
+          agent: 'codex',
+          workspaceId: 'demo-ws-api',
+          workspaceName: 'auth-refactor',
+          state: 'done',
+          kind: 'chat'
+        }
+      ]
+    }
+    try {
+      const res = (await callWorker('pixel.listSessions', ws, 12000)) as {
+        sessions?: Array<{
+          sessionId: string
+          terminalId: string | null
+          title: string
+          agent: string
+          workspaceId: string | null
+          workspaceName: string | null
+          state: string
+          kind: 'chat' | 'terminal'
+        }>
+      }
+      if (Array.isArray(res?.sessions)) return res.sessions
+    } catch {
+      // ignore
+    }
+    return []
+  }
+})
+
+world.boardCards = boardState.cards
+boardUi.setCards(boardState.cards)
+el<HTMLButtonElement>('openBoard').addEventListener('click', () => {
+  select(null)
+  boardUi.open()
+})
+
+// Inside Orca `window.orca` exists: show real agents. 不再啟用 DEMO 模式。
 const detected = (window as unknown as { orca?: HostLike }).orca
 if (detected && detected.host) {
   setDemo(false)
-  void startLive(detected)
+  void startLive(detected).then(() => hydrateBoardFromWorker())
 } else {
-  setDemo(true)
+  setDemo(false)
 }
 
 // Test hook (preview only, `?debug`): advance the simulation by hand, e.g. when the browser

@@ -1,6 +1,6 @@
 # Pixel Base
 
-**A living pixel-art office for your AI agents.** Pixel Base is an [Orca](https://github.com/stablyai/orca) plugin that shows the agents running in Orca as little office workers in an isometric pixel-art office: they sit at desks while they work, raise a `?` when they wait for you, shout `!` when they are blocked, and wander off to the lounge when they are idle.
+**A living pixel-art office and interactive task whiteboard for your AI agents.** Pixel Base is an [Orca](https://github.com/stablyai/orca) plugin originally created by [chantawatthanyaphattharin/pixel-base](https://github.com/chantawatthanyaphattharin/pixel-base) and extended in this repository (`kaio3o/pixel-base`) with a full-screen sticky-note whiteboard, worktree/session dispatch, Markdown task details, and persistent error logs.
 
 ![The Pixel Base office](docs/office.png)
 
@@ -15,7 +15,8 @@
 - **A "needs you" chip** in the title bar: how many agents are waiting for you or blocked, longest first. Click it for the list; each row has a **Focus** button that shows that agent's terminal.
 - **A warning when a plan limit is nearly used up:** the Usage chip turns amber from 70% of a window and red from 90%, and the dock says how long until it resets.
 - **A profile card** when you click a character: Orca's own state and how long it has lasted, the task, the agent's last five finished runs, a choice of 14 looks (suit, hoodie, lab coat, sweater, safety vest; the look is only a costume, it says nothing about the agent), and two buttons: **Focus terminal** and **Open workspace**.
-- **No AI calls and no data collection.** Pixel Base only mirrors what Orca already knows.
+- **Interactive Meeting-Room Whiteboard & Sticky-Note Dispatch:** Click the whiteboard on the Meeting room wall (or the toolbar **白板** button) to open a full-screen 5-column whiteboard (`backlog`, `ready`, `working`, `review`, `done`). Supports single/JSON batch sticky-note creation, Markdown task details, dependency locking, `targetFiles` conflict warnings, project/worktree selection, existing chat session continuation via title combobox, context menu actions, and persistent terminal/dispatch logs. When returning to the office, the assigned character walks to the whiteboard, picks up the sticky note with a 💡 bubble, returns to its desk, and dispatches the task.
+- **No external AI calls or telemetry.** Pixel Base only talks to your local Orca host and local Orca CLI.
 
 ![Profile card](docs/profile-card.png)
 
@@ -28,10 +29,12 @@
 ## Install
 
 ```sh
-orca plugin install chantawatthanyaphattharin/pixel-base
+orca plugin install kaio3o/pixel-base
 ```
 
 Orca lists exactly what the plugin is allowed to do and asks you to approve it with a fingerprint before anything runs. Read the next section first.
+
+> This repository is a derivative of [chantawatthanyaphattharin/pixel-base](https://github.com/chantawatthanyaphattharin/pixel-base) under the MIT License. Because Orca derives the plugin publisher id from the GitHub repository owner, this version installs as `kaio3o.pixel-base`. Do not keep both `chantawatthanyaphattharin.pixel-base` and `kaio3o.pixel-base` enabled at the same time if you only want one Pixel Base panel.
 
 ### Upgrading from 0.2.0 or earlier
 
@@ -59,15 +62,15 @@ Pixel Base runs a small worker so it can focus terminals, which Orca only lets a
 | --- | --- | --- |
 | `workspace:read` | Know which workspaces exist | Reads workspace names and branch names. |
 | `agent:read` | Show your agents | Reads each agent's state, kind, title, task and terminal id, and listens for status changes. |
-| `workspace:write` | The buttons on the profile card and the workspace list | Calls `terminal.focus` (show an agent's terminal) and `workspace.open` (show a workspace). Nothing else. |
+| `workspace:write` | The buttons on the profile card and the workspace list | Calls `terminal.focus` (show an agent's terminal) and `workspace.open` (show a workspace). |
+| `workspace:create` | Creating a dedicated worktree when a whiteboard card enters `ready` | Fallback to `workspace.create` when creating a worktree for a whiteboard task. |
+| `agent:launch` | Dispatching a whiteboard task when a character returns to its desk | Fallback to `agent.launch` when starting an agent for a whiteboard task. |
 | `history:read` | The Usage dock | Calls `agent.listSessions` and adds up each session's token count. Orca's answer also contains each session's title, which is often the start of your first message; the worker throws titles, workspaces and branches away and sends the panel only totals per agent kind. |
-| `storage:own` | Keep run counts across a restart | Writes one value (`state.v1`) to the plugin's own private storage: the counts and times of your last runs (see [Run history](#run-history)). Nothing else, and nothing leaves your computer. |
+| `storage:own` | Keep run counts and whiteboard cards across a restart | Writes `state.v1` (run counts/times) and `board.v1` (your local whiteboard cards) to the plugin's own private storage. Nothing leaves your computer. |
 
 The plugin also listens to two things Orca offers a worker without a capability of its own: the `agent.tool.after` hook (every finished tool call of an agent running in an Orca terminal; observe only) and the `agent.status.changed` event. They feed the message above a character's head (next section). The worker keeps only counts from them and never stores, logs or sends a path, a command or any output.
 
-The worker ([`src/worker.ts`](src/worker.ts)) contains seven handlers: list workspaces, what each agent's last run did, the history of finished runs, read plan limits, add up token usage, focus a terminal and open a workspace. It never types into a terminal, never starts, stops or resumes an agent, and never changes a workspace. `workspace:write` allows more than that (for example renaming a workspace) but this plugin does not use it. Nothing is sent anywhere: the panel has no network access and the worker makes no requests. The code is short on purpose so you can read all of it.
-
-**One thing that is not a listed permission:** to read your plan limits the worker runs Orca's own command-line tool, `orca account list --json`, the same command you could type in a terminal. This works because a worker is a normal program on your computer, so it needs no capability and Orca's approval text does not list it. It is the only command Pixel Base runs (fixed arguments, no shell, 8 s timeout). Its answer also lists your agent accounts' emails; the worker throws all of that away and sends the panel only percentages, reset times and the plan name. Pixel Base does not read your Claude or Codex login and makes no request to any provider.
+**Orca CLI commands used by the worker:** the worker invokes Orca's own local `orca` CLI (fixed arguments, no shell, bounded timeouts) for `orca account list --json` (plan limits; emails stripped), `orca project list --json`, `orca agent installed --json`, `orca agent models --agent <id> --json`, `orca agent list --json`, `orca worktree create/remove --json`, `orca agent launch --json`, and `orca agent send --json` when you dispatch or manage whiteboard tasks. Nothing is sent anywhere outside your local Orca host.
 
 ## What the characters show
 

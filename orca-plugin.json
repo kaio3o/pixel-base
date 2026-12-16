@@ -2,15 +2,15 @@
   "manifestVersion": 2,
   "id": "pixel-base",
   "name": "Pixel Base",
-  "version": "0.2.3",
-  "description": "An isometric pixel-art virtual office for your AI agents. Every agent running in Orca becomes a little office worker: it sits at a desk while it works, raises a ? when it waits for you, shouts ! when it is blocked and wanders to the lounge when it is idle. Click a character to see its profile, focus its terminal or open its workspace.",
+  "version": "0.3.0",
+  "description": "An isometric pixel-art virtual office for your AI agents with an interactive task whiteboard. Every agent running in Orca becomes a little office worker; manage sticky-note tasks on the meeting room whiteboard, assign projects/worktrees/sessions, and watch characters pick up and dispatch work.",
   "icon": "assets/icon.png",
   "author": {
-    "name": "chantawatthanyaphattharin",
-    "url": "https://github.com/chantawatthanyaphattharin"
+    "name": "kaio3o",
+    "url": "https://github.com/kaio3o"
   },
-  "repository": "https://github.com/chantawatthanyaphattharin/pixel-base",
-  "homepage": "https://github.com/chantawatthanyaphattharin/pixel-base#readme",
+  "repository": "https://github.com/kaio3o/pixel-base",
+  "homepage": "https://github.com/kaio3o/pixel-base#readme",
   "license": "MIT",
   "cover": {
     "path": "docs/office.png",
@@ -63,6 +63,12 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:launch"
     },
     {
       "kind": "history:read"

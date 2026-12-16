@@ -454,7 +454,7 @@ function drawHair(R: Rect, look: Look, front: boolean, hx: number, z: number): v
 
 // --- icon speech bubbles ------------------------------------------------------------------
 
-export type BubbleKind = 'think' | 'wait' | 'blocked' | 'done' | 'celebrate' | 'new'
+export type BubbleKind = 'think' | 'wait' | 'blocked' | 'done' | 'celebrate' | 'new' | 'idea'
 
 /** Which bubble (if any) a mood shows. */
 export function bubbleFor(mood: Mood): BubbleKind | null {
@@ -495,6 +495,10 @@ const ICONS: Record<BubbleKind, { rows: string[]; colors: Record<string, string>
   new: {
     rows: ['AA...AA', 'AAA.AAA', '.AAAAA.', '..AAA..', '...B...', '...B...', '...B...'],
     colors: { A: '#3fae4f', B: '#8a5a2f' }
+  },
+  idea: {
+    rows: ['..AAA..', '.ABAAA.', '.AAAAA.', '..AAA..', '..CCC..', '..CCC..', '...C...'],
+    colors: { A: '#ffd23f', B: '#fff6cc', C: '#7a8296' }
   }
 }
 

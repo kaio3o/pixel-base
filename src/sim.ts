@@ -3,9 +3,20 @@
 
 import { rng } from './gfx'
 import { LOOKS } from './character'
-import type { Mood, Pose, VisualStatus } from './character'
+import type { BubbleKind, Mood, Pose, VisualStatus } from './character'
 import type { DeskSlot } from './rooms'
 import type { NavGrid, Pos } from './nav'
+
+export const WHITEBOARD_SPOT: Pos = { gx: 15.75, gy: 0.75 }
+
+export interface BoardMission {
+  kind: 'pickup' | 'review'
+  cardId: string
+  phase: 'to_board' | 'pause' | 'to_desk'
+  pauseLeft: number
+  onAtBoard?: () => void
+  onSeated?: () => void
+}
 
 export type Mode = 'seated' | 'standing' | 'walking' | 'sitting' | 'rising'
 
@@ -52,8 +63,12 @@ export class Character {
   gy = 0
   mode: Mode = 'standing'
   path: Pos[] = []
-  target: 'desk' | 'spot' | null = null
+  target: 'desk' | 'spot' | 'board' | null = null
   spot = -1
+  /** 白板領取/回報任務動畫狀態。 */
+  boardMission: BoardMission | null = null
+  /** 白板停留時顯示的臨時氣泡（例如 💡）。 */
+  boardBubble: BubbleKind | null = null
   view: 'front' | 'back' = 'front'
   flip = false
   t = 0
@@ -163,6 +178,26 @@ export class Sim {
     this.chars.delete(id)
   }
 
+  /**
+   * 將原本坐在座位上的臨時小人原地無縫交接給真實啟動的 Agent：
+   * 保留座標、姿勢、外型與座位，避免啟動後起身離座再重坐回去。
+   */
+  adopt(oldId: string, newInfo: AgentInfo): Character | null {
+    const old = this.chars.get(oldId)
+    if (!old) return null
+    if (this.chars.has(newInfo.id) && newInfo.id !== oldId) {
+      this.remove(oldId)
+      return this.upsert(newInfo)
+    }
+    this.chars.delete(oldId)
+    if (old.spot >= 0 && this.spotOwner[old.spot] === oldId) {
+      this.spotOwner[old.spot] = newInfo.id
+    }
+    old.info = newInfo
+    this.chars.set(newInfo.id, old)
+    return old
+  }
+
   clear(): void {
     this.chars.clear()
     this.spotOwner.fill(null)
@@ -184,6 +219,24 @@ export class Sim {
     ch.lookId = next
   }
 
+  /** 指派小人走到牆面白板站位格 (15.75, 0.75) 停留，完成領取任務或移入待審核。 */
+  sendToWhiteboard(
+    id: string,
+    mission: Omit<BoardMission, 'phase' | 'pauseLeft'>,
+    pauseSec = 1.5
+  ): boolean {
+    const ch = this.chars.get(id)
+    if (!ch) return false
+    ch.boardBubble = null
+    ch.boardMission = { ...mission, phase: 'to_board', pauseLeft: pauseSec }
+    if (ch.mode === 'seated' || ch.mode === 'sitting') {
+      this.beginRise(ch)
+    } else if (ch.mode !== 'rising') {
+      this.walkToWhiteboard(ch)
+    }
+    return true
+  }
+
   update(dt: number): void {
     for (const ch of this.chars.values()) this.step(ch, dt)
   }
@@ -194,21 +247,48 @@ export class Sim {
     ch.t += dt
     ch.age += dt
     const status = ch.info.status
+    const mission = ch.boardMission
     switch (ch.mode) {
       case 'seated':
-        if (status === 'idle') this.beginRise(ch)
+        if (mission?.phase === 'to_board') this.beginRise(ch)
+        else if (!mission && status === 'idle') this.beginRise(ch)
         break
       case 'standing':
-        if (wantsDesk(status)) this.goToDesk(ch)
-        else if (status === 'idle') {
+        if (mission) {
+          if (mission.phase === 'to_board') {
+            this.walkToWhiteboard(ch)
+          } else if (mission.phase === 'pause') {
+            mission.pauseLeft -= dt
+            if (mission.pauseLeft <= 0) {
+              ch.boardBubble = null
+              mission.onAtBoard?.()
+              if (mission.kind === 'pickup') {
+                mission.phase = 'to_desk'
+                this.goToDesk(ch)
+              } else {
+                ch.boardMission = null
+              }
+            }
+          } else if (mission.phase === 'to_desk') {
+            this.goToDesk(ch)
+          }
+        } else if (wantsDesk(status)) {
+          this.goToDesk(ch)
+        } else if (status === 'idle') {
           ch.idleT -= dt
           if (ch.spot < 0 || ch.idleT <= 0) this.goToSpot(ch)
         }
         break
       case 'walking':
-        if (ch.target === 'spot' && wantsDesk(status)) this.goToDesk(ch)
-        else if (ch.target === 'desk' && status === 'idle') this.goToSpot(ch)
-        else this.walk(ch, dt)
+        if (mission) {
+          this.walk(ch, dt)
+        } else if (ch.target === 'spot' && wantsDesk(status)) {
+          this.goToDesk(ch)
+        } else if (ch.target === 'desk' && status === 'idle') {
+          this.goToSpot(ch)
+        } else {
+          this.walk(ch, dt)
+        }
         break
       case 'sitting':
       case 'rising': {
@@ -217,14 +297,49 @@ export class Sim {
         ch.gx = ch.from.gx + (ch.to.gx - ch.from.gx) * k
         ch.gy = ch.from.gy + (ch.to.gy - ch.from.gy) * k
         if (k >= 1) {
-          if (ch.mode === 'sitting') ch.mode = 'seated'
-          else {
+          if (ch.mode === 'sitting') {
+            ch.mode = 'seated'
+            if (ch.boardMission?.phase === 'to_desk') {
+              const cb = ch.boardMission.onSeated
+              ch.boardMission = null
+              cb?.()
+            }
+          } else {
             ch.mode = 'standing'
             ch.idleT = 0.4
+            if (ch.boardMission?.phase === 'to_board') {
+              this.walkToWhiteboard(ch)
+            }
           }
         }
         break
       }
+    }
+  }
+
+  private walkToWhiteboard(ch: Character): void {
+    this.releaseSpot(ch)
+    const goal = this.nav.nearestFree(WHITEBOARD_SPOT.gx, WHITEBOARD_SPOT.gy) ?? WHITEBOARD_SPOT
+    const path = this.nav.findPath(ch, goal)
+    if (!path) {
+      this.arriveBoard(ch)
+      return
+    }
+    ch.path = path
+    ch.target = 'board'
+    ch.mode = 'walking'
+    if (!path.length) this.arriveBoard(ch)
+  }
+
+  private arriveBoard(ch: Character): void {
+    ch.mode = 'standing'
+    ch.target = null
+    ch.path = []
+    ch.view = 'back'
+    ch.flip = false
+    if (ch.boardMission) {
+      ch.boardMission.phase = 'pause'
+      if (ch.boardMission.kind === 'pickup') ch.boardBubble = 'idea'
     }
   }
 
@@ -246,6 +361,11 @@ export class Sim {
     const path = this.nav.findPath(ch, this.approach(ch))
     if (!path) {
       this.seat(ch) // unreachable: never leave an agent stranded
+      if (ch.boardMission?.phase === 'to_desk') {
+        const cb = ch.boardMission.onSeated
+        ch.boardMission = null
+        cb?.()
+      }
       return
     }
     ch.path = path
@@ -290,6 +410,10 @@ export class Sim {
   }
 
   private arrive(ch: Character): void {
+    if (ch.target === 'board') {
+      this.arriveBoard(ch)
+      return
+    }
     if (ch.target === 'desk') {
       ch.from = { gx: ch.gx, gy: ch.gy }
       ch.to = ch.desk.seat

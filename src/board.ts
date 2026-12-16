@@ -1,0 +1,488 @@
+// 任務白板資料模型、JSON 批次解析、相依性與路徑衝突驗證。
+
+export type BoardColumn = 'backlog' | 'ready' | 'working' | 'review' | 'done'
+
+export type PickupState = 'idle' | 'preparing' | 'pending_pickup' | 'walking_pickup' | 'error'
+
+export type ReviewStatus = 'done' | 'waiting' | 'blocked' | 'timeout' | null
+
+export type WorkspaceMode = 'auto' | 'existing'
+
+export interface BoardCard {
+  id: string
+  title: string
+  prompt: string
+  agent: string
+  model: string
+  effort: string
+  parallel: boolean
+  dependsOn: string[]
+  targetFiles: string[]
+  column: BoardColumn
+  pickupState: PickupState
+  pickupError?: string
+  reviewStatus: ReviewStatus
+  /** auto = 移入開始區時自動建新 Worktree；existing = 延續既有 Worktree */
+  workspaceMode?: WorkspaceMode
+  workspaceId?: string | null
+  workspaceName?: string | null
+  branch?: string | null
+  terminalId?: string | null
+  sessionId?: string | null
+  /** 若從標題下拉框選中既有對話，存該對話的 orca_session_id 以直接續聊 */
+  targetSessionId?: string | null
+  /** 開新對話時的介面偏好：空字串 = 依 Orca 預設，或指定 chat / terminal */
+  surface?: '' | 'chat' | 'terminal'
+  project?: string | null
+  assignedCharId?: string | null
+  createdAt: number
+  updatedAt: number
+  startedAt?: number
+  /** Agent 實際透過 CLI/Host 啟動完成後的時間戳，未設定前不應誤判為已完成 */
+  launchedAt?: number
+}
+
+export interface BoardState {
+  version: 1
+  cards: BoardCard[]
+  updatedAt: number
+}
+
+export interface ColumnMeta {
+  id: BoardColumn
+  label: string
+  hint: string
+}
+
+export const BOARD_COLUMNS: ColumnMeta[] = [
+  { id: 'backlog', label: '待命 / 草稿', hint: '不建立 Worktree' },
+  { id: 'ready', label: '開始區', hint: '拖入預建 Worktree，返回辦公室領取' },
+  { id: 'working', label: '進行中', hint: 'Agent 執行中' },
+  { id: 'review', label: '待審核', hint: '完成 / 需確認 / 卡住' },
+  { id: 'done', label: '已完成', hint: '解鎖後續相依任務' }
+]
+
+export const AGENT_OPTIONS = ['claude', 'codex', 'antigravity', 'gemini'] as const
+
+export const AGENT_COLORS: Record<string, string> = {
+  claude: '#f08a4b', // 暖橘
+  codex: '#3ed17a', // 翠綠
+  antigravity: '#a78bfa', // 紫羅蘭
+  agy: '#a78bfa', // 紫羅蘭（別名相容）
+  gemini: '#38bdf8' // 晴空藍
+}
+
+export interface StickyPalette {
+  paper: string
+  header: string
+  fold: string
+  border: string
+}
+
+/** 實體便利貼色票（柔和高對比紙色 + 頂部膠條 + 折角陰影） */
+export const AGENT_STICKY_PALETTE: Record<string, StickyPalette> = {
+  claude: { paper: '#ffdfb8', header: '#f5b878', fold: '#e6a35e', border: '#e3a562' },
+  codex: { paper: '#c7f4d7', header: '#8ee3ad', fold: '#6ec991', border: '#75cf97' },
+  antigravity: { paper: '#e4d8ff', header: '#c4adff', fold: '#a88cf0', border: '#b197f2' },
+  agy: { paper: '#e4d8ff', header: '#c4adff', fold: '#a88cf0', border: '#b197f2' },
+  gemini: { paper: '#cbeeff', header: '#91d6fc', fold: '#6dbbe6', border: '#7bc3eb' }
+}
+
+export function stickyPalette(agent: string): StickyPalette {
+  const key = agent.trim().toLowerCase()
+  return AGENT_STICKY_PALETTE[key] ?? { paper: '#fff3a8', header: '#f5df6c', fold: '#dec54b', border: '#e3cc59' }
+}
+
+export const AGENT_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  agy: 'Antigravity',
+  gemini: 'Gemini'
+}
+
+export const DEFAULT_EFFORTS = ['', 'low', 'medium', 'high'] as const
+
+export function agentColor(agent: string): string {
+  const key = agent.trim().toLowerCase()
+  return AGENT_COLORS[key] ?? '#ffd23f'
+}
+
+export function agentLabel(agent: string): string {
+  const key = agent.trim().toLowerCase()
+  return AGENT_LABELS[key] ?? (agent.trim() || 'Agent')
+}
+
+export function normalizeAgent(raw: unknown): string {
+  if (typeof raw !== 'string') return 'claude'
+  const s = raw.trim().toLowerCase()
+  if (!s) return 'claude'
+  if (s === 'agy' || s.includes('antigravity')) return 'antigravity'
+  return s.slice(0, 32)
+}
+
+export function slugifyWorktreeName(card: Pick<BoardCard, 'id' | 'title'>): string {
+  const base = `${card.id}-${card.title}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  return base || `task-${Date.now().toString(36)}`
+}
+
+export function makeCardId(existing: readonly BoardCard[]): string {
+  const used = new Set(existing.map((c) => c.id))
+  for (let i = 1; i < 9999; i++) {
+    const id = `T-${String(i).padStart(2, '0')}`
+    if (!used.has(id)) return id
+  }
+  return `T-${Date.now().toString(36)}`
+}
+
+export function emptyBoard(): BoardState {
+  return { version: 1, cards: [], updatedAt: Date.now() }
+}
+
+function asStringArray(v: unknown): string[] {
+  if (Array.isArray(v)) {
+    return v
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((s) => s.length > 0)
+  }
+  if (typeof v === 'string') {
+    return v
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+  }
+  return []
+}
+
+function normalizePath(p: string): string {
+  return p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase()
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const na = normalizePath(a)
+  const nb = normalizePath(b)
+  if (!na || !nb) return false
+  if (na === nb) return true
+  if (na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`)) return true
+  return false
+}
+
+/** 找出尚未進入 done 欄的前置相依卡片 ID。 */
+export function getBlockingDeps(card: BoardCard, allCards: readonly BoardCard[]): string[] {
+  if (!card.dependsOn.length) return []
+  const byId = new Map(allCards.map((c) => [c.id, c]))
+  const blocking: string[] = []
+  for (const depId of card.dependsOn) {
+    if (depId === card.id) continue
+    const dep = byId.get(depId)
+    if (!dep || dep.column !== 'done') blocking.push(depId)
+  }
+  return blocking
+}
+
+export interface ConflictInfo {
+  withCardIds: string[]
+  files: string[]
+}
+
+/** 檢查 ready 與 working 欄卡片間 targetFiles 路徑重疊。 */
+export function getTargetFileConflicts(allCards: readonly BoardCard[]): Map<string, ConflictInfo> {
+  const active = allCards.filter((c) => (c.column === 'ready' || c.column === 'working') && c.targetFiles.length > 0)
+  const result = new Map<string, ConflictInfo>()
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const a = active[i]
+      const b = active[j]
+      const overlap: string[] = []
+      for (const fa of a.targetFiles) {
+        for (const fb of b.targetFiles) {
+          if (pathsOverlap(fa, fb)) {
+            if (!overlap.includes(fa)) overlap.push(fa)
+          }
+        }
+      }
+      if (overlap.length > 0) {
+        const ra = result.get(a.id) ?? { withCardIds: [], files: [] }
+        if (!ra.withCardIds.includes(b.id)) ra.withCardIds.push(b.id)
+        for (const f of overlap) if (!ra.files.includes(f)) ra.files.push(f)
+        result.set(a.id, ra)
+
+        const rb = result.get(b.id) ?? { withCardIds: [], files: [] }
+        if (!rb.withCardIds.includes(a.id)) rb.withCardIds.push(a.id)
+        for (const f of overlap) if (!rb.files.includes(f)) rb.files.push(f)
+        result.set(b.id, rb)
+      }
+    }
+  }
+  return result
+}
+
+/** 剝除 Markdown 圍欄後批次解析 JSON 卡片陣列（預設放入 backlog，不建立 Worktree）。 */
+export function parseBatchJson(raw: string, existing: readonly BoardCard[]): { cards: BoardCard[]; error?: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { cards: [], error: '請貼上 JSON 內容' }
+  const stripped = trimmed
+    .replace(/^```(?:json|jsonc)?\s*/i, '')
+    .replace(/\s*```\s*$/, '')
+    .trim()
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stripped)
+  } catch (err) {
+    return { cards: [], error: `JSON 格式錯誤：${err instanceof Error ? err.message : String(err)}` }
+  }
+
+  const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : null
+  if (!list || list.length === 0) {
+    return { cards: [], error: 'JSON 必須為卡片物件或陣列' }
+  }
+
+  const now = Date.now()
+  const running = [...existing]
+  const created: BoardCard[] = []
+
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const o = item as Record<string, unknown>
+    const rawId = typeof o.id === 'string' && o.id.trim() ? o.id.trim().slice(0, 32) : ''
+    const id = rawId && !running.some((c) => c.id === rawId) ? rawId : makeCardId(running)
+    const title = typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : `未命名任務 ${id}`
+    const prompt =
+      typeof o.prompt === 'string' && o.prompt.trim()
+        ? o.prompt.trim()
+        : typeof o.description === 'string' && o.description.trim()
+          ? o.description.trim()
+          : title
+    const wsId = typeof o.workspaceId === 'string' && o.workspaceId.trim() ? o.workspaceId.trim() : typeof o.workspace_id === 'string' && o.workspace_id.trim() ? o.workspace_id.trim() : null
+    const wsName = typeof o.workspaceName === 'string' && o.workspaceName.trim() ? o.workspaceName.trim() : typeof o.workspace === 'string' && o.workspace.trim() ? o.workspace.trim() : null
+    const branch = typeof o.branch === 'string' && o.branch.trim() ? o.branch.trim() : null
+    const card: BoardCard = {
+      id,
+      title,
+      prompt,
+      agent: normalizeAgent(o.agent),
+      model: typeof o.model === 'string' ? o.model.trim() : '',
+      effort: typeof o.effort === 'string' ? o.effort.trim().toLowerCase() : '',
+      parallel: o.parallel !== false,
+      dependsOn: asStringArray(o.depends_on ?? o.dependsOn),
+      targetFiles: asStringArray(o.target_files ?? o.targetFiles),
+      column: 'backlog',
+      pickupState: 'idle',
+      reviewStatus: null,
+      workspaceMode: wsId || wsName ? 'existing' : 'auto',
+      workspaceId: wsId,
+      workspaceName: wsName,
+      branch,
+      project: typeof o.project === 'string' ? o.project.trim() : null,
+      createdAt: now + i,
+      updatedAt: now + i
+    }
+    running.push(card)
+    created.push(card)
+  }
+
+  if (created.length === 0) return { cards: [], error: '找不到可匯入的卡片資料' }
+  return { cards: created }
+}
+
+/** 組合送給 Agent 的最終 Prompt：開新對話時以標題置頂作為對話命名，末尾附帶 targetFiles 修改範圍限制。 */
+export function buildFinalPrompt(card: BoardCard): string {
+  const title = card.title.trim()
+  const rawBody = card.prompt.trim()
+  let base = rawBody || title
+  if (!card.targetSessionId && title && rawBody && rawBody !== title && !rawBody.startsWith(title) && !rawBody.startsWith(`【${title}】`)) {
+    base = `【${title}】\n${rawBody}`
+  }
+  if (!card.targetFiles.length) return base
+  const list = card.targetFiles.map((f) => `- ${f}`).join('\n')
+  return `${base}\n\n【修改範圍限制】\n請嚴格將檔案變更限制在以下目標路徑內，避免修改範圍外的檔案：\n${list}`
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function renderInlineMd(raw: string): string {
+  // 先抽出行內程式碼，避免內部符號被誤當成粗斜體
+  const codes: string[] = []
+  let text = escapeHtml(raw).replace(/`([^`\n]+)`/g, (_, code: string) => {
+    const idx = codes.length
+    codes.push(`<code>${code}</code>`)
+    return `\u0000CODE${idx}\u0000`
+  })
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  text = text.replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>')
+  return text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx: string) => codes[Number(idx)] ?? '')
+}
+
+/** 輕量且安全（HTML 轉義）的 Markdown 轉 HTML，供便利貼卡片與任務細節預覽使用。 */
+export function renderMarkdown(md: string): string {
+  const src = md.replace(/\r\n/g, '\n').trim()
+  if (!src) return ''
+  const lines = src.split('\n')
+  const out: string[] = []
+  let inCode = false
+  let codeBuf: string[] = []
+  let listTag: 'ul' | 'ol' | null = null
+
+  const closeList = (): void => {
+    if (listTag) {
+      out.push(`</${listTag}>`)
+      listTag = null
+    }
+  }
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      closeList()
+      if (!inCode) {
+        inCode = true
+        codeBuf = []
+      } else {
+        out.push(`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`)
+        inCode = false
+      }
+      continue
+    }
+    if (inCode) {
+      codeBuf.push(line)
+      continue
+    }
+
+    const trimmed = line.trim()
+    if (!trimmed) {
+      closeList()
+      continue
+    }
+
+    const heading = /^(#{1,3})\s+(.+)$/.exec(trimmed)
+    if (heading) {
+      closeList()
+      const lvl = heading[1].length
+      out.push(`<h${lvl}>${renderInlineMd(heading[2])}</h${lvl}>`)
+      continue
+    }
+
+    const quote = /^>\s?(.*)$/.exec(trimmed)
+    if (quote) {
+      closeList()
+      out.push(`<blockquote>${renderInlineMd(quote[1])}</blockquote>`)
+      continue
+    }
+
+    const check = /^[-*]\s+\[([ xX])\]\s+(.+)$/.exec(trimmed)
+    if (check) {
+      if (listTag !== 'ul') {
+        closeList()
+        listTag = 'ul'
+        out.push('<ul class="md-checks">')
+      }
+      const checked = check[1].toLowerCase() === 'x'
+      out.push(`<li class="${checked ? 'is-done' : ''}">${checked ? '☑' : '☐'} ${renderInlineMd(check[2])}</li>`)
+      continue
+    }
+
+    const ul = /^[-*]\s+(.+)$/.exec(trimmed)
+    if (ul) {
+      if (listTag !== 'ul') {
+        closeList()
+        listTag = 'ul'
+        out.push('<ul>')
+      }
+      out.push(`<li>${renderInlineMd(ul[1])}</li>`)
+      continue
+    }
+
+    const ol = /^\d+\.\s+(.+)$/.exec(trimmed)
+    if (ol) {
+      if (listTag !== 'ol') {
+        closeList()
+        listTag = 'ol'
+        out.push('<ol>')
+      }
+      out.push(`<li>${renderInlineMd(ol[1])}</li>`)
+      continue
+    }
+
+    closeList()
+    out.push(`<p>${renderInlineMd(trimmed)}</p>`)
+  }
+
+  if (inCode) {
+    out.push(`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`)
+  }
+  closeList()
+  return out.join('')
+}
+
+/** 還原與清洗儲存資料（board.v1）。 */
+export function sanitizeBoardState(raw: unknown): BoardState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyBoard()
+  const r = raw as Record<string, unknown>
+  const cardsRaw = Array.isArray(r.cards) ? r.cards : []
+  const validCols = new Set<BoardColumn>(['backlog', 'ready', 'working', 'review', 'done'])
+  const validPickup = new Set<PickupState>(['idle', 'preparing', 'pending_pickup', 'walking_pickup', 'error'])
+  const validReview = new Set(['done', 'waiting', 'blocked', 'timeout'])
+  const cards: BoardCard[] = []
+  const seen = new Set<string>()
+
+  for (const item of cardsRaw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const o = item as Record<string, unknown>
+    const id = typeof o.id === 'string' && o.id.trim() ? o.id.trim().slice(0, 32) : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const col = validCols.has(o.column as BoardColumn) ? (o.column as BoardColumn) : 'backlog'
+    let pickup = validPickup.has(o.pickupState as PickupState) ? (o.pickupState as PickupState) : 'idle'
+    // 重新載入時若卡在 walking_pickup，退回 pending_pickup
+    if (pickup === 'walking_pickup') pickup = col === 'ready' ? 'pending_pickup' : 'idle'
+    const review = typeof o.reviewStatus === 'string' && validReview.has(o.reviewStatus) ? (o.reviewStatus as ReviewStatus) : null
+    cards.push({
+      id,
+      title: typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : id,
+      prompt: typeof o.prompt === 'string' ? o.prompt : '',
+      agent: normalizeAgent(o.agent),
+      model: typeof o.model === 'string' ? o.model : '',
+      effort: typeof o.effort === 'string' ? o.effort : '',
+      parallel: o.parallel !== false,
+      dependsOn: asStringArray(o.dependsOn),
+      targetFiles: asStringArray(o.targetFiles),
+      column: col,
+      pickupState: pickup,
+      pickupError: typeof o.pickupError === 'string' ? o.pickupError : undefined,
+      reviewStatus: review,
+      workspaceMode: o.workspaceMode === 'existing' ? 'existing' : 'auto',
+      workspaceId: typeof o.workspaceId === 'string' ? o.workspaceId : null,
+      workspaceName: typeof o.workspaceName === 'string' ? o.workspaceName : null,
+      branch: typeof o.branch === 'string' ? o.branch : null,
+      terminalId: typeof o.terminalId === 'string' ? o.terminalId : null,
+      sessionId: typeof o.sessionId === 'string' ? o.sessionId : null,
+      targetSessionId: typeof o.targetSessionId === 'string' && o.targetSessionId.trim() ? o.targetSessionId.trim() : null,
+      surface: o.surface === 'chat' || o.surface === 'terminal' ? o.surface : '',
+      project: typeof o.project === 'string' ? o.project : null,
+      assignedCharId: typeof o.assignedCharId === 'string' ? o.assignedCharId : null,
+      createdAt: typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : Date.now(),
+      updatedAt: typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : Date.now(),
+      startedAt: typeof o.startedAt === 'number' && Number.isFinite(o.startedAt) ? o.startedAt : undefined,
+      launchedAt: typeof o.launchedAt === 'number' && Number.isFinite(o.launchedAt) ? o.launchedAt : undefined
+    })
+  }
+
+  return {
+    version: 1,
+    cards,
+    updatedAt: typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : Date.now()
+  }
+}

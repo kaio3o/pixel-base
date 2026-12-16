@@ -93,15 +93,16 @@ function cliEnv(): Record<string, string | undefined> {
 
 /** Runs Orca's CLI (replaceable in tests). Fixed arguments, no shell, a timeout, a size cap. */
 export const cli = {
-  async run(args: string[]): Promise<string> {
+  async run(args: string[], timeoutMs = 8000): Promise<string> {
     let lastError: unknown = null
     for (const bin of orcaCliCandidates()) {
       try {
         return await new Promise<string>((resolve, reject) => {
-          execFile(bin, args, { timeout: 8000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: cliEnv() }, (error, stdout) => {
+          execFile(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: cliEnv() }, (error, stdout, stderr) => {
             if (!error) return resolve(String(stdout))
-            // With --json the CLI explains a failure on stdout as {error:{code,message}}; keep that for the log.
-            ;(error as CodedError & { detail?: string }).detail = String(stdout ?? '').slice(0, 4000)
+            // With --json the CLI explains a failure on stdout as {error:{code,message}}; also keep stderr.
+            const combined = String(stdout ?? '').trim() || String(stderr ?? '').trim()
+            ;(error as CodedError & { detail?: string }).detail = combined.slice(0, 4000)
             reject(error)
           })
         })
@@ -505,7 +506,301 @@ export class RunTracker {
 }
 
 const STATE_KEY = 'state.v1'
+const BOARD_KEY = 'board.v1'
 const SAVE_EVERY_MS = 2000
+
+export interface InstalledAgentInfo {
+  id: string
+  label: string
+  isDefault: boolean
+}
+
+/** 從 `orca agent installed --json` 解析本機可用的真實 --agent ID 清單。 */
+export function installedAgentsFrom(parsed: unknown): InstalledAgentInfo[] {
+  const root = asRecord(parsed)
+  const container = asRecord(root.result ?? root)
+  const raw = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(container.agents)
+      ? container.agents
+      : Array.isArray(root.agents)
+        ? root.agents
+        : []
+  const out: InstalledAgentInfo[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      const id = item.trim()
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push({ id, label: id, isDefault: false })
+    } else if (item && typeof item === 'object') {
+      const a = item as Record<string, unknown>
+      const id =
+        typeof a.id === 'string' && a.id.trim()
+          ? a.id.trim()
+          : typeof a.agent === 'string' && a.agent.trim()
+            ? a.agent.trim()
+            : ''
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      const label =
+        typeof a.label === 'string' && a.label.trim()
+          ? a.label.trim()
+          : typeof a.displayName === 'string' && a.displayName.trim()
+            ? a.displayName.trim()
+            : typeof a.name === 'string' && a.name.trim()
+              ? a.name.trim()
+              : id
+      out.push({ id, label, isDefault: a.default === true || a.isDefault === true })
+    }
+  }
+  return out.slice(0, 30)
+}
+
+export interface ProjectInfo {
+  id: string
+  name: string
+}
+
+export interface AgentSessionInfo {
+  sessionId: string
+  terminalId: string | null
+  title: string
+  agent: string
+  workspaceId: string | null
+  workspaceName: string | null
+  state: string
+  kind: 'chat' | 'terminal'
+}
+
+/** 從 `orca agent list --json` 解析既有對話與終端機清單（供標題下拉選單續聊用）。 */
+export function agentSessionsFrom(parsed: unknown): AgentSessionInfo[] {
+  const root = asRecord(parsed)
+  const container = asRecord(root.result ?? root)
+  const raw = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(container.agents)
+      ? container.agents
+      : Array.isArray(root.agents)
+        ? root.agents
+        : Array.isArray(container.sessions)
+          ? container.sessions
+          : []
+  const out: AgentSessionInfo[] = []
+  const seen = new Set<string>()
+  const str = (obj: Record<string, unknown>, ...keys: string[]): string => {
+    for (const k of keys) {
+      if (typeof obj[k] === 'string' && (obj[k] as string).trim()) return (obj[k] as string).trim()
+    }
+    return ''
+  }
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const a = item as Record<string, unknown>
+    const sessionId = str(a, 'sessionId', 'orcaSessionId', 'id')
+    const terminalId = str(a, 'terminalId', 'terminalHandle') || null
+    const key = sessionId || terminalId
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    const ws = asRecord(a.workspace ?? a.worktree)
+    const title = str(a, 'title', 'name') || str(asRecord(a.task), 'title') || str(a, 'agent') || key
+    const kindRaw = str(a, 'surface', 'kind', 'type').toLowerCase()
+    const kind: 'chat' | 'terminal' = kindRaw === 'terminal' || (!sessionId && !!terminalId) ? 'terminal' : 'chat'
+    out.push({
+      sessionId,
+      terminalId,
+      title: title.slice(0, 120),
+      agent: str(a, 'agent', 'agentId') || 'agent',
+      workspaceId: str(a, 'workspaceId') || str(ws, 'id', 'workspaceId') || null,
+      workspaceName: str(a, 'workspaceName') || str(ws, 'name', 'displayName') || null,
+      state: str(a, 'state') || 'done',
+      kind
+    })
+  }
+  return out.slice(0, 60)
+}
+
+/** 從 `orca project list --json` 解析專案清單。 */
+export function projectsFrom(parsed: unknown): ProjectInfo[] {
+  const root = asRecord(parsed)
+  const container = asRecord(root.result ?? root)
+  const raw = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(container.projects)
+      ? container.projects
+      : Array.isArray(root.projects)
+        ? root.projects
+        : []
+  const out: ProjectInfo[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      const name = item.trim()
+      if (seen.has(name)) continue
+      seen.add(name)
+      out.push({ id: name, name })
+    } else if (item && typeof item === 'object') {
+      const p = item as Record<string, unknown>
+      const id =
+        typeof p.id === 'string' && p.id.trim()
+          ? p.id.trim()
+          : typeof p.projectId === 'string' && p.projectId.trim()
+            ? p.projectId.trim()
+            : ''
+      const name =
+        typeof p.name === 'string' && p.name.trim()
+          ? p.name.trim()
+          : typeof p.displayName === 'string' && p.displayName.trim()
+            ? p.displayName.trim()
+            : id
+      const key = id || name
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      out.push({ id: key, name: name || key })
+    }
+  }
+  return out.slice(0, 60)
+}
+
+/** 過濾控制字元並拒絕以 `-` 開頭的字串，防止 CLI 旗標注入 (Flag Injection)。 */
+function safeCliValue(raw: string, field: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  if (cleaned.startsWith('-')) fail('invalid_params', `${field} cannot start with '-'`)
+  return cleaned
+}
+
+/** 驗證 Worktree selector 安全性：禁止空值、current/active 別名或含路徑遍歷 (`..`)。 */
+function isSafeWorktreeSelector(selector: string): boolean {
+  const s = selector.trim()
+  if (!s || s.startsWith('-')) return false
+  const lower = s.toLowerCase()
+  if (lower === 'current' || lower === 'active') return false
+  if (lower.startsWith('path:') && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(s.slice(5))) return false
+  return true
+}
+
+/** 將常見簡稱正規化為 Orca CLI 接受的 agent ID（例如 agy -> antigravity）。 */
+function normalizeCliAgentId(agent: string): string {
+  const s = agent.trim().toLowerCase()
+  if (s === 'agy') return 'antigravity'
+  return s || 'claude'
+}
+
+/** 從 `orca agent models --agent <id> --json` 輸出解析可用模型與 effort 清單。 */
+export function modelsFrom(parsed: unknown): { models: string[]; efforts: string[] } {
+  const root = asRecord(parsed)
+  const container = asRecord(root.result ?? root)
+  const rawModels = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(container.models)
+      ? container.models
+      : Array.isArray(root.models)
+        ? root.models
+        : []
+  const models: string[] = []
+  const efforts = new Set<string>()
+  for (const item of rawModels) {
+    if (typeof item === 'string' && item.trim()) {
+      if (!models.includes(item.trim())) models.push(item.trim())
+    } else if (item && typeof item === 'object') {
+      const m = item as Record<string, unknown>
+      const id =
+        typeof m.id === 'string' && m.id.trim()
+          ? m.id.trim()
+          : typeof m.model === 'string' && m.model.trim()
+            ? m.model.trim()
+            : typeof m.name === 'string' && m.name.trim()
+              ? m.name.trim()
+              : ''
+      if (id && !models.includes(id)) models.push(id)
+      const ef = m.efforts ?? m.reasoningEfforts
+      if (Array.isArray(ef)) {
+        for (const e of ef) if (typeof e === 'string' && e.trim()) efforts.add(e.trim().toLowerCase())
+      }
+    }
+  }
+  const topEfforts = container.efforts ?? root.efforts
+  if (Array.isArray(topEfforts)) {
+    for (const e of topEfforts) if (typeof e === 'string' && e.trim()) efforts.add(e.trim().toLowerCase())
+  }
+  return { models: models.slice(0, 40), efforts: [...efforts].slice(0, 12) }
+}
+
+/** 從 CLI 或 Host 回傳擷取 workspaceId / branch / terminalId / sessionId。 */
+function extractDispatchResult(raw: unknown): {
+  workspaceId: string | null
+  workspaceName: string | null
+  branch: string | null
+  terminalId: string | null
+  sessionId: string | null
+} {
+  const root = asRecord(raw)
+  const res = asRecord(root.result ?? root)
+  const ws = asRecord(res.workspace ?? res.worktree ?? res)
+  const agent = asRecord(res.agent ?? res.terminal ?? res)
+  const launch = asRecord(res.launch)
+  const outcome = asRecord(launch.outcome ?? res.outcome)
+  const str = (obj: Record<string, unknown>, ...keys: string[]): string | null => {
+    for (const k of keys) {
+      if (typeof obj[k] === 'string' && (obj[k] as string).trim()) return (obj[k] as string).trim()
+    }
+    return null
+  }
+  const outcomeKind = str(outcome, 'kind')
+  const outcomeHandle = str(outcome, 'handle')
+  return {
+    workspaceId: str(res, 'workspaceId') ?? str(ws, 'workspaceId', 'id'),
+    workspaceName: str(ws, 'name', 'displayName') ?? str(res, 'name'),
+    branch: str(ws, 'branch') ?? str(res, 'branch'),
+    terminalId:
+      str(res, 'terminalId', 'agentTerminalHandle') ??
+      str(agent, 'terminalId', 'id') ??
+      (outcomeKind === 'terminal' ? outcomeHandle : null),
+    sessionId:
+      str(res, 'sessionId') ??
+      str(agent, 'sessionId') ??
+      (outcomeKind === 'chat' ? outcomeHandle : null)
+  }
+}
+
+/** 將 workspaceId / workspaceName / workspaceKind 組成 `orca agent launch --worktree` 可接受的 selector 清單。 */
+export function buildWorktreeSelectors(workspaceId: string, workspaceName: string, workspaceKind: string, branch: string): string[] {
+  const out: string[] = []
+  const add = (s: string): void => {
+    if (s && !out.includes(s)) out.push(s)
+  }
+  if (workspaceId) {
+    if (workspaceId.startsWith('id:') || workspaceId.startsWith('folder:') || workspaceId.startsWith('name:') || workspaceId.startsWith('branch:')) {
+      add(workspaceId)
+    } else if (workspaceKind === 'folder') {
+      add(`folder:${workspaceId}`)
+    } else if (workspaceId.includes('::')) {
+      add(`id:${workspaceId}`)
+    } else {
+      add(`id:${workspaceId}`)
+      add(`folder:${workspaceId}`)
+    }
+  }
+  if (workspaceName) add(`name:${workspaceName}`)
+  if (branch) add(`branch:${branch}`)
+  return out
+}
+
+function describeCliError(error: unknown): string {
+  const detail = (error as { detail?: string } | null)?.detail
+  if (detail) {
+    try {
+      const parsed = JSON.parse(detail) as { error?: { code?: string; message?: string } }
+      if (parsed?.error?.message) {
+        return `${parsed.error.code ? `${parsed.error.code}: ` : ''}${parsed.error.message}`.slice(0, 220)
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return String((error as Error)?.message ?? error).split('\n')[0].slice(0, 220)
+}
 
 /** Writes the pending state to storage right now (set by `activate`, used by `deactivate`). */
 let flushNow: (() => Promise<void>) | null = null
@@ -722,5 +1017,315 @@ export default function activate(orca: WorkerApi): void {
     if (!match) fail('action_failed', 'Orca could not find that workspace')
     await orca.host.call('workspace.open', { workspaceId: match.id })
     return { opened: true }
+  })
+
+  // --- 任務白板：持久化 (board.v1)、模型讀取、Worktree 預建與雙軌派工 ---
+
+  orca.panels.handle('pixel.board.get', async () => {
+    if (orca.grantedCapabilities && !orca.grantedCapabilities.includes('storage:own')) {
+      return { state: null, persisted: false }
+    }
+    try {
+      const res = (await orca.host.call('storage.get', { key: BOARD_KEY })) as { value?: unknown } | null
+      return { state: res?.value ?? null, persisted: true }
+    } catch (error) {
+      orca.log(`board.get failed (${(error as CodedError).code ?? 'error'})`)
+      return { state: null, persisted: false }
+    }
+  })
+
+  orca.panels.handle('pixel.board.set', async (input) => {
+    if (orca.grantedCapabilities && !orca.grantedCapabilities.includes('storage:own')) {
+      return { saved: false }
+    }
+    const payload = asRecord(input)
+    if (!payload.state || typeof payload.state !== 'object') fail('invalid_params', 'state is required')
+    try {
+      await orca.host.call('storage.set', { key: BOARD_KEY, value: payload.state as Json })
+      return { saved: true }
+    } catch (error) {
+      orca.log(`board.set failed (${(error as CodedError).code ?? 'error'})`)
+      return { saved: false }
+    }
+  })
+
+  orca.panels.handle('pixel.listSessions', async (input) => {
+    const workspaceId = text(input, 'workspaceId').trim()
+    const workspaceName = text(input, 'workspaceName').trim()
+    const workspaceKind = text(input, 'workspaceKind').trim()
+    const branch = text(input, 'branch').trim()
+    const selectors = buildWorktreeSelectors(workspaceId, workspaceName, workspaceKind, branch)
+    if (selectors.length > 0) {
+      for (const selector of selectors) {
+        try {
+          const raw = await cli.run(['agent', 'list', '--worktree', selector, '--json'], 10000)
+          return { available: true, sessions: agentSessionsFrom(JSON.parse(raw)) }
+        } catch {
+          // 試下一個 selector
+        }
+      }
+    }
+    try {
+      const raw = await cli.run(['agent', 'list', '--json'], 10000)
+      return { available: true, sessions: agentSessionsFrom(JSON.parse(raw)) }
+    } catch (error) {
+      orca.log(`listSessions failed: ${describeCliError(error)}`)
+      return { available: false, sessions: [] }
+    }
+  })
+
+  orca.panels.handle('pixel.listProjects', async () => {
+    try {
+      const raw = await cli.run(['project', 'list', '--json'], 10000)
+      const projects = projectsFrom(JSON.parse(raw))
+      if (projects.length > 0) return { available: true, projects }
+    } catch (error) {
+      orca.log(`listProjects CLI fallback: ${describeCliError(error)}`)
+    }
+    try {
+      const list = (await orca.host.call('workspace.list', {})) as {
+        workspaces: Array<{ project?: string | null }>
+      }
+      const seen = new Set<string>()
+      const projects: ProjectInfo[] = []
+      for (const w of list.workspaces) {
+        const p = typeof w.project === 'string' ? w.project.trim() : ''
+        if (!p || seen.has(p)) continue
+        seen.add(p)
+        projects.push({ id: p, name: p })
+      }
+      return { available: projects.length > 0, projects }
+    } catch {
+      return { available: false, projects: [] }
+    }
+  })
+
+  orca.panels.handle('pixel.listAgents', async () => {
+    try {
+      const raw = await cli.run(['agent', 'installed', '--json'], 10000)
+      const agents = installedAgentsFrom(JSON.parse(raw))
+      return { available: agents.length > 0, agents }
+    } catch (error) {
+      const reason = describeCliError(error)
+      orca.log(`listAgents failed: ${reason}`)
+      return { available: false, agents: [], reason }
+    }
+  })
+
+  orca.panels.handle('pixel.listModels', async (input) => {
+    const agent = safeCliValue(normalizeCliAgentId(text(input, 'agent')), 'agent')
+    if (!agent) fail('invalid_params', 'agent is required')
+    try {
+      // 首次查詢模型時 Orca 可能會等 provider 回報目錄，逾時設為 20 秒
+      const raw = await cli.run(['agent', 'models', '--agent', agent, '--json'], 20000)
+      const parsed = JSON.parse(raw)
+      const { models, efforts } = modelsFrom(parsed)
+      return { available: models.length > 0, models, efforts }
+    } catch (error) {
+      const reason = describeCliError(error)
+      orca.log(`listModels(${agent}) failed: ${reason}`)
+      return { available: false, models: [], efforts: [], reason }
+    }
+  })
+
+  async function resolveProject(preferred: string): Promise<string> {
+    if (preferred) return preferred
+    try {
+      const list = (await orca.host.call('workspace.list', {})) as {
+        workspaces: Array<{ project?: string | null; kind?: string }>
+      }
+      const withProject = list.workspaces.find((w) => typeof w.project === 'string' && w.project.trim().length > 0)
+      return withProject?.project?.trim() ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  // 步驟 A：卡片拖入 ready 後，在背景預先建立獨立 git worktree 與分支
+  orca.panels.handle('pixel.board.prepareWorktree', async (input) => {
+    const name = safeCliValue(text(input, 'name'), 'name')
+    if (!name) fail('invalid_params', 'name is required')
+    const project = safeCliValue(await resolveProject(text(input, 'project').trim()), 'project')
+
+    // 先嘗試透過 Orca CLI 建立 worktree，失敗則 fallback 至 host workspace.create
+    try {
+      const args = ['worktree', 'create', '--name', name]
+      if (project) args.push('--project', project)
+      args.push('--json')
+      const raw = await cli.run(args, 20000)
+      const parsed = JSON.parse(raw)
+      const info = extractDispatchResult(parsed)
+      return { ...info, workspaceName: info.workspaceName ?? name, method: 'cli' }
+    } catch (cliErr) {
+      orca.log(`prepareWorktree CLI fallback: ${String((cliErr as Error).message ?? cliErr).slice(0, 160)}`)
+      const params: Record<string, unknown> = { name }
+      if (project) params.project = project
+      const res = await orca.host.call('workspace.create', params)
+      const info = extractDispatchResult(res)
+      return { ...info, workspaceName: info.workspaceName ?? name, method: 'host' }
+    }
+  })
+
+  // 步驟 B：小人走回座位後啟動 CLI Agent（優先使用 Orca CLI 正確語法，失敗自動 Fallback 至 Host API）
+  orca.panels.handle('pixel.board.launchAgent', async (input) => {
+    const agent = safeCliValue(normalizeCliAgentId(text(input, 'agent')), 'agent')
+    const prompt = text(input, 'prompt').replace(/\u0000/g, '').trim()
+    const model = safeCliValue(text(input, 'model'), 'model')
+    // Orca CLI 規定 --effort 必須搭配 --model
+    const effort = model ? safeCliValue(text(input, 'effort'), 'effort') : ''
+    const name = safeCliValue(text(input, 'name'), 'name')
+    let workspaceId = safeCliValue(text(input, 'workspaceId'), 'workspaceId')
+    const workspaceName = safeCliValue(text(input, 'workspaceName'), 'workspaceName')
+    const workspaceKind = safeCliValue(text(input, 'workspaceKind'), 'workspaceKind')
+    const branch = safeCliValue(text(input, 'branch'), 'branch')
+    const project = safeCliValue(await resolveProject(text(input, 'project').trim()), 'project')
+    const targetSessionId = safeCliValue(text(input, 'targetSessionId'), 'targetSessionId')
+    const surfaceRaw = text(input, 'surface').trim().toLowerCase()
+    const surface = surfaceRaw === 'chat' || surfaceRaw === 'terminal' ? surfaceRaw : ''
+
+    // 情境 0：指定延續既有對話（標題下拉框選取既有 Chat Session）→ 使用 `orca agent send`
+    if (targetSessionId && prompt) {
+      try {
+        const raw = await cli.run(['agent', 'send', '--id', targetSessionId, '--text', prompt, '--json'], 25000)
+        const info = extractDispatchResult(JSON.parse(raw))
+        return {
+          workspaceId: info.workspaceId ?? (workspaceId || null),
+          workspaceName: info.workspaceName ?? (workspaceName || null),
+          branch: info.branch ?? (branch || null),
+          terminalId: info.terminalId,
+          sessionId: info.sessionId ?? targetSessionId,
+          method: 'cli:send'
+        }
+      } catch (sendErr) {
+        orca.log(`launchAgent agent send (${targetSessionId}) failed: ${describeCliError(sendErr)}`)
+        // 若不是 chat session（例如 terminal）或已失效，繼續嘗試在該 worktree 開新對話
+      }
+    }
+
+    // 情境 1：尚未建立 Worktree（一次建立並啟動 Agent）
+    if (!workspaceId && !workspaceName) {
+      const wtName = name || `task-${Date.now().toString(36)}`
+      try {
+        const args = ['worktree', 'create', '--name', wtName]
+        if (project) args.push('--project', project)
+        args.push('--agent', agent)
+        if (model) args.push('--model', model)
+        if (effort) args.push('--effort', effort)
+        if (surface) args.push('--surface', surface)
+        if (prompt) args.push('--prompt', prompt)
+        args.push('--activate', '--json')
+        const raw = await cli.run(args, 28000)
+        const info = extractDispatchResult(JSON.parse(raw))
+        return { ...info, workspaceName: info.workspaceName ?? wtName, method: 'cli:worktree' }
+      } catch (cliErr) {
+        orca.log(`launchAgent cli worktree fallback: ${describeCliError(cliErr)}`)
+      }
+      // Fallback：透過 host workspace.create + agent.launch
+      const wsParams: Record<string, unknown> = { name: wtName }
+      if (project) wsParams.project = project
+      const wsRes = await orca.host.call('workspace.create', wsParams)
+      const wsInfo = extractDispatchResult(wsRes)
+      workspaceId = wsInfo.workspaceId ?? ''
+      if (!workspaceId) fail('action_failed', 'Could not create workspace for task')
+      const launchParams: Record<string, unknown> = { workspaceId, agent, prompt }
+      if (model) launchParams.model = model
+      if (effort) launchParams.effort = effort
+      const launchRes = await orca.host.call('agent.launch', launchParams)
+      const launchInfo = extractDispatchResult(launchRes)
+      return {
+        workspaceId,
+        workspaceName: wsInfo.workspaceName ?? wtName,
+        branch: wsInfo.branch ?? launchInfo.branch,
+        terminalId: launchInfo.terminalId,
+        sessionId: launchInfo.sessionId,
+        method: 'host:fallback'
+      }
+    }
+
+    // 情境 2：已有 Worktree（步驟 A 預建或指定延續既有工作樹）
+    // 正確 CLI 參數為 `orca agent launch --agent <id> --worktree <selector> --prompt <text> --json`
+    const selectors = buildWorktreeSelectors(workspaceId, workspaceName, workspaceKind, branch)
+    let lastCliErr: unknown = null
+    for (const selector of selectors) {
+      try {
+        const args = ['agent', 'launch', '--agent', agent, '--worktree', selector]
+        if (model) args.push('--model', model)
+        if (effort) args.push('--effort', effort)
+        if (surface) args.push('--surface', surface)
+        if (prompt) args.push('--prompt', prompt)
+        args.push('--focus', '--json')
+        const raw = await cli.run(args, 25000)
+        const info = extractDispatchResult(JSON.parse(raw))
+        return {
+          ...info,
+          workspaceId: info.workspaceId ?? (workspaceId || null),
+          workspaceName: info.workspaceName ?? (workspaceName || null),
+          branch: info.branch ?? (branch || null),
+          method: 'cli:agent'
+        }
+      } catch (cliErr) {
+        lastCliErr = cliErr
+        orca.log(`launchAgent cli (${selector}) failed: ${describeCliError(cliErr)}`)
+      }
+    }
+
+    // Fallback：改走 host agent.launch
+    try {
+      const launchParams: Record<string, unknown> = { workspaceId, agent, prompt }
+      if (model) launchParams.model = model
+      if (effort) launchParams.effort = effort
+      const launchRes = await orca.host.call('agent.launch', launchParams)
+      const info = extractDispatchResult(launchRes)
+      return {
+        ...info,
+        workspaceId: info.workspaceId ?? (workspaceId || null),
+        workspaceName: info.workspaceName ?? (workspaceName || null),
+        branch: info.branch ?? (branch || null),
+        method: 'host:agent'
+      }
+    } catch (hostErr) {
+      const why = lastCliErr ? `${describeCliError(lastCliErr)} / host: ${describeCliError(hostErr)}` : describeCliError(hostErr)
+      fail('action_failed', why)
+    }
+  })
+
+  // 執行中追加補充指令：`orca agent send --id <sessionId> --text <text> --now --json`
+  orca.panels.handle('pixel.board.sendInstruction', async (input) => {
+    const sessionId = safeCliValue(text(input, 'sessionId'), 'sessionId')
+    const instruction = text(input, 'text').replace(/\u0000/g, '').trim()
+    if (!sessionId) fail('invalid_params', '此任務尚無可傳送的 Chat Session ID（終端機 Agent 請直接聚焦終端機輸入）')
+    if (!instruction) fail('invalid_params', '補充指令不可為空')
+    try {
+      const raw = await cli.run(['agent', 'send', '--id', sessionId, '--text', instruction, '--now', '--json'], 25000)
+      const info = extractDispatchResult(JSON.parse(raw))
+      return { sent: true, sessionId: info.sessionId ?? sessionId }
+    } catch (error) {
+      fail('action_failed', describeCliError(error))
+    }
+  })
+
+  // 取消 / 終止任務：可選擇清理或保留 Orca 管理的 Worktree（絕不直接操作檔案系統路徑）
+  orca.panels.handle('pixel.board.cancelTask', async (input) => {
+    const payload = asRecord(input)
+    const removeWorktree = payload.removeWorktree === true
+    if (!removeWorktree) return { cancelled: true, worktreeRemoved: false }
+
+    const workspaceId = safeCliValue(text(input, 'workspaceId'), 'workspaceId')
+    const workspaceName = safeCliValue(text(input, 'workspaceName'), 'workspaceName')
+    const workspaceKind = safeCliValue(text(input, 'workspaceKind'), 'workspaceKind')
+    const branch = safeCliValue(text(input, 'branch'), 'branch')
+    const selectors = buildWorktreeSelectors(workspaceId, workspaceName, workspaceKind, branch).filter(isSafeWorktreeSelector)
+    if (selectors.length === 0) return { cancelled: true, worktreeRemoved: false }
+
+    let lastErr: unknown = null
+    for (const selector of selectors) {
+      try {
+        await cli.run(['worktree', 'rm', '--worktree', selector, '--force', '--json'], 20000)
+        return { cancelled: true, worktreeRemoved: true, selector }
+      } catch (err) {
+        lastErr = err
+      }
+    }
+    fail('action_failed', `無法移除 Worktree：${describeCliError(lastErr)}`)
   })
 }

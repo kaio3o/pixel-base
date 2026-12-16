@@ -71,6 +71,7 @@ export interface WorkspaceInfo {
   name: string
   kind: string
   branch: string | null
+  project?: string | null
 }
 
 /** The focused workspace as Orca last reported it. */
@@ -162,6 +163,8 @@ export class AgentFeed {
   private busy = false
   private again = false
   private counter = 0
+  /** 舊版 Orca 的 agents.list 不支援 workspaceId 參數，偵測到 invalid_params 後降級為全域查詢。 */
+  private supportsWorkspaceScope = true
 
   constructor(
     private readonly orca: HostLike,
@@ -242,12 +245,17 @@ export class AgentFeed {
           successes++
           for (const raw of res.agents ?? []) found.push({ raw, ws })
         } catch (error) {
+          const code = (error as { code?: string } | null)?.code
+          if (ws && (code === 'invalid_params' || code === 'not_supported' || code === 'unknown_method')) {
+            this.supportsWorkspaceScope = false
+          }
           lastError = error // one workspace failing must not hide the others
         }
       }
       // Every workspace (bots included), plus the focused one as a safety net; duplicates merge by key.
       const focused = this.workspaces?.find((w) => w.name === this.context?.displayName) ?? null
-      await Promise.all([...(this.workspaces ?? []).slice(0, 20).map((w) => read(w)), read(null)])
+      const targets = this.supportsWorkspaceScope ? (this.workspaces ?? []).slice(0, 20) : []
+      await Promise.all([...targets.map((w) => read(w)), read(null)])
       if (successes === 0) throw lastError ?? new Error('could not read agents')
       this.error = null
       this.reconcile(found, focused)
@@ -347,6 +355,19 @@ export class AgentFeed {
 
   get count(): number {
     return this.recs.size
+  }
+
+  /** 強制讓特定 Agent 使用指定桌位（與既有使用該桌者交換），配合無縫交接避免換桌重坐。 */
+  setDeskFor(key: string, deskIndex: number): void {
+    if (deskIndex < 0 || deskIndex >= this.deskCount) return
+    const target = this.recs.get(key)
+    if (!target || target.deskIndex === deskIndex) return
+    for (const other of this.recs.values()) {
+      if (other !== target && other.deskIndex === deskIndex) {
+        other.deskIndex = target.deskIndex
+      }
+    }
+    target.deskIndex = deskIndex
   }
 
   /** Agents that did not get a desk because the office is full. */

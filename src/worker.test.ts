@@ -52,7 +52,6 @@ test('list workspaces returns ids and names only (no paths)', async () => {
   assert.equal(out.workspaces.some((w) => 'path' in w), false)
   await worker.deactivate()
 })
-
 test('usage sums tokens per agent for today and the last 7 days, and drops everything else', async () => {
   const host = mockHost({
     capabilities: CAPS,
@@ -575,65 +574,4 @@ test('a provider Orca flags as error still gives its numbers when they are recen
   assert.deepEqual(main.limitsFrom(parsed('error', 15, win(2, -1), null), now), [])
   // a provider that is simply unavailable never counts, even with numbers
   assert.deepEqual(main.limitsFrom(parsed('unavailable', 1, win(2, 225), win(59, 865)), now), [])
-})
-
-test('task.dispatched accepts the approved contract and reports exact missing fields', () => {
-  const parsed = main.parseTaskDispatched({
-    taskId: 'task-1',
-    title: 'Implement T2',
-    creatorId: 'creator-1',
-    assigneeId: 'assignee-1',
-    creatorKind: 'unknown',
-    status: 'queued',
-    dependsOn: ['task-0'],
-    updatedAt: '2026-12-17T07:00:00Z'
-  })
-  assert.equal(parsed.ok, true)
-  if (parsed.ok) assert.equal(parsed.value.assigneeId, 'assignee-1')
-
-  assert.deepEqual(main.parseTaskDispatched({ title: 'Only a title' }), {
-    ok: false,
-    error: 'missing field: taskId'
-  })
-  assert.deepEqual(main.parseTaskDispatched({
-    taskId: 'task-1',
-    title: 'Implement T2',
-    creatorId: 'creator-1',
-    assigneeId: 'assignee-1',
-    creatorKind: 'unknown',
-    status: 'queued',
-    updatedAt: 'not-a-date'
-  }), { ok: false, error: 'invalid field: updatedAt' })
-})
-
-test('task.dispatched upserts only by taskId and preserves missing optional fields', () => {
-  const first = main.upsertTaskDispatchedState(null, {
-    taskId: 'task-1',
-    title: 'First title',
-    creatorId: 'creator-1',
-    assigneeId: 'assignee-1',
-    creatorKind: 'unknown',
-    status: 'blocked',
-    updatedAt: '2026-12-17T07:00:00Z'
-  }, 100)
-  assert.equal(first.ok, true)
-  if (!first.ok) return
-  const card = (first.state.cards as Array<Record<string, unknown>>)[0]
-  assert.equal(card.taskId, 'task-1')
-  assert.equal(card.creatorLabel, null)
-  assert.equal(card.creatorColor, null)
-  assert.equal(card.agent, '')
-
-  const second = main.upsertTaskDispatchedState(first.state, {
-    taskId: 'task-1',
-    title: 'Second title',
-    creatorId: 'creator-1',
-    assigneeId: 'assignee-1',
-    creatorKind: 'unknown',
-    status: 'done',
-    updatedAt: '2026-12-17T07:01:00Z'
-  }, 200)
-  assert.equal(second.ok, true)
-  if (!second.ok) return
-  assert.equal((second.state.cards as unknown[]).length, 1)
 })

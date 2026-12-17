@@ -51,7 +51,8 @@ export interface RawAgent {
   state: OrcaState
   stateStartedAt: number
   sessionId?: string | null
-  task?: { title: string } | null
+  taskId?: string | null
+  task?: { id?: string; taskId?: string; title: string } | null
 }
 
 /** The slice of `window.orca` Pixel Base uses. */
@@ -92,6 +93,7 @@ export interface AgentView {
   kind: string
   title: string
   task: string
+  taskId: string | null
   raw: OrcaState
   since: number
   status: VisualStatus
@@ -134,6 +136,7 @@ interface Rec {
   kind: string
   title: string
   task: string
+  taskId: string | null
   raw: OrcaState
   since: number
   deskIndex: number
@@ -144,6 +147,7 @@ const POLL_MS = 15000 // safety net; events normally trigger refreshes much soon
 export class AgentFeed {
   /** Called whenever the agent list, a state or the workspace label changed. */
   onChange: () => void = () => {}
+  onWorkspaceCreated: (payload: unknown) => void = () => {}
   workspaceLabel: string | null = null
   /** State changes Orca reported, newest first. */
   readonly activity: ActivityItem[] = []
@@ -190,6 +194,11 @@ export class AgentFeed {
         this.scheduleRefresh()
       }) as never)
       if (ws) this.disposers.push(() => ws.dispose())
+      const created = this.orca.on('workspace.created', ((event: unknown) => {
+        this.scheduleRefresh()
+        this.onWorkspaceCreated(event)
+      }) as never)
+      if (created) this.disposers.push(() => created.dispose())
     } catch {
       // No agent:read approval for events: fall back to polling faster.
       this.eventsOk = false
@@ -293,6 +302,7 @@ export class AgentFeed {
           kind: '',
           title: '',
           task: '',
+          taskId: null,
           raw: a.state,
           since: a.stateStartedAt,
           deskIndex: -1
@@ -306,6 +316,7 @@ export class AgentFeed {
       rec.kind = a.agent ?? 'agent'
       rec.title = a.title ?? ''
       rec.task = a.task?.title ?? ''
+      rec.taskId = a.taskId ?? a.task?.taskId ?? a.task?.id ?? null
       rec.raw = a.state
       rec.since = a.stateStartedAt
       if (created || changed) {
@@ -396,6 +407,7 @@ export class AgentFeed {
         kind: r.kind,
         title: r.title,
         task: r.task,
+        taskId: r.taskId,
         raw: r.raw,
         since: r.since,
         status: visualStatus(r.raw, r.since, this.outcomes.get(r.key), now),

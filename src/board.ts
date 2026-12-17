@@ -51,7 +51,8 @@ export interface BoardCard {
   startedAt?: number
   /** Agent 實際透過 CLI/Host 啟動完成後的時間戳，未設定前不應誤判為已完成 */
   launchedAt?: number
-  /** task.dispatched contract fields */
+  /** Orca-reported task and workspace identity fields. */
+  workspaceCreated?: boolean
   taskId?: string | null
   creatorId?: string | null
   assigneeId?: string | null
@@ -186,78 +187,148 @@ export function syncCardWithOrca(card: BoardCard, snapshot: OrcaTaskSnapshot): b
   return changed
 }
 
-export interface TaskDispatchedSnapshot {
-  taskId: string
+export interface WorkspaceCreatedSnapshot {
+  workspaceId: string
+  workspaceName: string
   title: string
-  creatorId: string
-  assigneeId: string
-  creatorKind: TaskCreatorKind
-  creatorLabel?: string
-  creatorColor?: string
+  branch?: string
+  taskId?: string
   agent?: string
-  status: DispatchedTaskStatus
-  dependsOn?: string[]
-  updatedAt: string
+  creatorId?: string
+  creatorKind?: TaskCreatorKind
+  creatorLabel?: string
 }
 
-/** Create or replace one board card for a taskId. It never matches or merges by title. */
-export function upsertTaskDispatchedCard(state: BoardState, snapshot: TaskDispatchedSnapshot, now = Date.now()): boolean {
-  const index = state.cards.findIndex((card) => card.taskId === snapshot.taskId || card.id === snapshot.taskId)
-  const column: BoardColumn =
-    snapshot.status === 'working' ? 'working'
-      : snapshot.status === 'review' ? 'review'
-        : snapshot.status === 'done' ? 'done'
-          : 'backlog'
-  const reviewStatus: ReviewStatus = snapshot.status === 'blocked' ? 'blocked' : snapshot.status === 'review' ? 'waiting' : snapshot.status === 'done' ? 'done' : null
-  if (index >= 0) {
-    const card = state.cards[index]
-    const next = {
-      ...card,
-      id: snapshot.taskId,
-      taskId: snapshot.taskId,
-      title: snapshot.title,
-      creatorId: snapshot.creatorId,
-      assigneeId: snapshot.assigneeId,
-      creatorKind: snapshot.creatorKind,
-      creatorLabel: snapshot.creatorLabel ?? null,
-      creatorColor: snapshot.creatorColor ?? null,
-      agent: snapshot.agent?.trim() || card.agent,
-      dependsOn: snapshot.dependsOn ?? card.dependsOn,
-      taskStatus: snapshot.status,
-      dispatchedUpdatedAt: snapshot.updatedAt,
-      column,
-      reviewStatus,
-      updatedAt: now
-    }
-    state.cards[index] = next
-  } else {
-    state.cards.push({
-      id: snapshot.taskId,
-      taskId: snapshot.taskId,
-      title: snapshot.title,
-      prompt: snapshot.title,
-      agent: snapshot.agent?.trim() || '',
-      model: '',
-      effort: '',
-      parallel: true,
-      dependsOn: snapshot.dependsOn ?? [],
-      targetFiles: [],
-      column,
-      pickupState: 'idle',
-      reviewStatus,
-      creatorId: snapshot.creatorId,
-      assigneeId: snapshot.assigneeId,
-      creatorKind: snapshot.creatorKind,
-      creatorLabel: snapshot.creatorLabel ?? null,
-      creatorColor: snapshot.creatorColor ?? null,
-      taskStatus: snapshot.status,
-      dispatchedUpdatedAt: snapshot.updatedAt,
-      createdAt: now,
-      updatedAt: now
-    })
+function record(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
+}
+
+function nonEmptyString(...values: unknown[]): string | undefined {
+  return values.find((value): value is string => typeof value === 'string' && value.trim().length > 0)?.trim()
+}
+
+/** Reads Orca's workspace.created payload without inventing task, creator, or agent details. */
+export function parseWorkspaceCreated(payload: unknown): WorkspaceCreatedSnapshot | null {
+  const event = record(payload)
+  const workspace = record(event.workspace)
+  const task = record(event.task)
+  const workspaceId = nonEmptyString(event.workspaceId, workspace.workspaceId, workspace.id)
+  if (!workspaceId) return null
+
+  const path = nonEmptyString(event.path, workspace.path)
+  const pathName = path?.split(/[\\/]/).filter(Boolean).pop()
+  const workspaceName =
+    nonEmptyString(event.workspaceName, event.displayName, event.name, workspace.name, workspace.displayName) ??
+    pathName ??
+    `Workspace ${workspaceId}`
+  const taskId = nonEmptyString(event.taskId, task.taskId, task.id)
+  const title = nonEmptyString(event.taskTitle, task.title, event.title) ?? workspaceName
+  const creatorKindValue = nonEmptyString(event.creatorKind, task.creatorKind)
+  const creatorKind: TaskCreatorKind | undefined =
+    creatorKindValue === 'bot' || creatorKindValue === 'user' || creatorKindValue === 'system' || creatorKindValue === 'unknown'
+      ? creatorKindValue
+      : undefined
+
+  return {
+    workspaceId,
+    workspaceName,
+    title,
+    branch: nonEmptyString(event.branch, workspace.branch),
+    taskId,
+    agent: nonEmptyString(event.agent, task.agent),
+    creatorId: nonEmptyString(event.creatorId, task.creatorId),
+    creatorKind,
+    creatorLabel: nonEmptyString(event.creatorLabel, task.creatorLabel)
   }
-  state.updatedAt = now
-  return true
+}
+
+export interface WorkspaceCardUpsert {
+  card: BoardCard
+  created: boolean
+  changed: boolean
+}
+
+/** Upserts on Orca IDs only; repeated workspace/task events never duplicate cards by title. */
+export function upsertWorkspaceCreatedCard(state: BoardState, snapshot: WorkspaceCreatedSnapshot, now = Date.now()): WorkspaceCardUpsert {
+  const index = state.cards.findIndex((card) =>
+    card.workspaceId === snapshot.workspaceId ||
+    (snapshot.taskId && (card.taskId === snapshot.taskId || card.id === snapshot.taskId)) ||
+    card.id === snapshot.workspaceId
+  )
+  const created = index < 0
+  const existing = created ? null : state.cards[index]
+  const id = snapshot.taskId ?? snapshot.workspaceId
+  const card: BoardCard = existing
+    ? {
+        ...existing,
+        taskId: snapshot.taskId ?? existing.taskId ?? null,
+        workspaceCreated: true,
+        workspaceId: snapshot.workspaceId,
+        workspaceName: snapshot.workspaceName || existing.workspaceName,
+        branch: snapshot.branch ?? existing.branch ?? null,
+        createdBy: snapshot.creatorLabel ?? snapshot.creatorId ?? existing.createdBy ?? null,
+        creatorId: snapshot.creatorId ?? existing.creatorId ?? null,
+        creatorKind: snapshot.creatorKind ?? existing.creatorKind ?? null,
+        creatorLabel: snapshot.creatorLabel ?? existing.creatorLabel ?? null,
+        agent: snapshot.agent?.trim() || existing.agent,
+        updatedAt: now
+      }
+    : {
+        id,
+        taskId: snapshot.taskId ?? null,
+        title: snapshot.title,
+        prompt: snapshot.title,
+        agent: snapshot.agent?.trim() ?? '',
+        model: '',
+        effort: '',
+        parallel: true,
+        dependsOn: [],
+        targetFiles: [],
+        column: 'backlog',
+        pickupState: 'idle',
+        reviewStatus: null,
+        workspaceMode: 'existing',
+        workspaceCreated: true,
+        workspaceId: snapshot.workspaceId,
+        workspaceName: snapshot.workspaceName,
+        branch: snapshot.branch ?? null,
+        createdBy: snapshot.creatorLabel ?? snapshot.creatorId ?? null,
+        creatorId: snapshot.creatorId ?? null,
+        creatorKind: snapshot.creatorKind ?? null,
+        creatorLabel: snapshot.creatorLabel ?? null,
+        createdAt: now,
+        updatedAt: now
+      }
+  const changed =
+    created ||
+    card.workspaceId !== existing?.workspaceId ||
+    card.workspaceCreated !== existing?.workspaceCreated ||
+    card.taskId !== existing?.taskId ||
+    card.workspaceName !== existing?.workspaceName ||
+    card.branch !== existing?.branch ||
+    card.createdBy !== existing?.createdBy ||
+    card.creatorId !== existing?.creatorId ||
+    card.creatorKind !== existing?.creatorKind ||
+    card.creatorLabel !== existing?.creatorLabel ||
+    card.agent !== existing?.agent
+  if (created) state.cards.push(card)
+  else state.cards[index] = card
+  if (changed) state.updatedAt = now
+  return { card, created, changed }
+}
+
+/** Copies reported agent progress into a card created from Orca's workspace event. */
+export function syncWorkspaceCardWithOrca(
+  card: BoardCard,
+  snapshot: OrcaTaskSnapshot & { taskId?: string | null }
+): boolean {
+  let changed = syncCardWithOrca(card, snapshot)
+  if (snapshot.taskId && !card.taskId) {
+    card.taskId = snapshot.taskId
+    changed = true
+  }
+  if (changed) card.updatedAt = Date.now()
+  return changed
 }
 
 export function emptyBoard(): BoardState {
@@ -387,7 +458,7 @@ export function parseBatchJson(raw: string, existing: readonly BoardCard[]): { c
       id,
       title,
       prompt,
-      agent: typeof o.taskId === 'string' && (!o.agent || typeof o.agent !== 'string' || !o.agent.trim())
+      agent: (o.workspaceCreated === true || typeof o.taskId === 'string') && (!o.agent || typeof o.agent !== 'string' || !o.agent.trim())
         ? ''
         : normalizeAgent(o.agent),
       model: typeof o.model === 'string' ? o.model.trim() : '',
@@ -576,7 +647,9 @@ export function sanitizeBoardState(raw: unknown): BoardState {
       id,
       title: typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : id,
       prompt: typeof o.prompt === 'string' ? o.prompt : '',
-      agent: normalizeAgent(o.agent),
+      agent: (o.workspaceCreated === true || typeof o.taskId === 'string') && (!o.agent || typeof o.agent !== 'string' || !o.agent.trim())
+        ? ''
+        : normalizeAgent(o.agent),
       model: typeof o.model === 'string' ? o.model : '',
       effort: typeof o.effort === 'string' ? o.effort : '',
       parallel: o.parallel !== false,
@@ -587,6 +660,7 @@ export function sanitizeBoardState(raw: unknown): BoardState {
       pickupError: typeof o.pickupError === 'string' ? o.pickupError : undefined,
       reviewStatus: review,
       workspaceMode: o.workspaceMode === 'existing' ? 'existing' : 'auto',
+      workspaceCreated: o.workspaceCreated === true,
       workspaceId: typeof o.workspaceId === 'string' ? o.workspaceId : null,
       workspaceName: typeof o.workspaceName === 'string' ? o.workspaceName : null,
       branch: typeof o.branch === 'string' ? o.branch : null,

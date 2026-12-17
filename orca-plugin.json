@@ -48,7 +48,10 @@
         "on": "agent.status.changed"
       },
       {
-        "on": "task.dispatched"
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
       }
     ],
     "hooks": [

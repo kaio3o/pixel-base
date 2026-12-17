@@ -231,105 +231,6 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 }
 
-export type TaskDispatchedStatus = 'queued' | 'working' | 'review' | 'done' | 'blocked'
-export type TaskCreatorKind = 'bot' | 'user' | 'system' | 'unknown'
-
-export interface TaskDispatchedPayload {
-  taskId: string
-  title: string
-  creatorId: string
-  assigneeId: string
-  creatorKind: TaskCreatorKind
-  creatorLabel?: string
-  creatorColor?: string
-  agent?: string
-  status: TaskDispatchedStatus
-  dependsOn?: string[]
-  updatedAt: string
-}
-
-export type TaskDispatchedParse =
-  | { ok: true; value: TaskDispatchedPayload }
-  | { ok: false; error: string }
-
-/** Parse only the approved task.dispatched contract; no title-only or guessed matching. */
-export function parseTaskDispatched(payload: unknown): TaskDispatchedParse {
-  const e = asRecord(payload)
-  const required = ['taskId', 'title', 'creatorId', 'assigneeId', 'creatorKind', 'status', 'updatedAt'] as const
-  for (const key of required) {
-    if (typeof e[key] !== 'string' || !e[key].trim()) return { ok: false, error: `missing field: ${key}` }
-  }
-  const creatorKind = e.creatorKind as string
-  if (!['bot', 'user', 'system', 'unknown'].includes(creatorKind)) return { ok: false, error: 'invalid field: creatorKind' }
-  const status = e.status as string
-  if (!['queued', 'working', 'review', 'done', 'blocked'].includes(status)) return { ok: false, error: 'invalid field: status' }
-  if (Number.isNaN(Date.parse(e.updatedAt as string))) return { ok: false, error: 'invalid field: updatedAt' }
-  if (e.dependsOn !== undefined && (!Array.isArray(e.dependsOn) || e.dependsOn.some((v) => typeof v !== 'string'))) {
-    return { ok: false, error: 'invalid field: dependsOn' }
-  }
-  if (e.creatorLabel !== undefined && typeof e.creatorLabel !== 'string') return { ok: false, error: 'invalid field: creatorLabel' }
-  if (e.creatorColor !== undefined && typeof e.creatorColor !== 'string') return { ok: false, error: 'invalid field: creatorColor' }
-  if (e.agent !== undefined && typeof e.agent !== 'string') return { ok: false, error: 'invalid field: agent' }
-  return {
-    ok: true,
-    value: {
-      taskId: (e.taskId as string).trim(),
-      title: (e.title as string).trim(),
-      creatorId: (e.creatorId as string).trim(),
-      assigneeId: (e.assigneeId as string).trim(),
-      creatorKind: creatorKind as TaskCreatorKind,
-      creatorLabel: typeof e.creatorLabel === 'string' && e.creatorLabel.trim() ? e.creatorLabel.trim() : undefined,
-      creatorColor: typeof e.creatorColor === 'string' && e.creatorColor.trim() ? e.creatorColor.trim() : undefined,
-      agent: typeof e.agent === 'string' && e.agent.trim() ? e.agent.trim() : undefined,
-      status: status as TaskDispatchedStatus,
-      dependsOn: Array.isArray(e.dependsOn) ? e.dependsOn as string[] : undefined,
-      updatedAt: (e.updatedAt as string).trim()
-    }
-  }
-}
-
-/** Worker-side board upsert, intentionally keyed only by taskId. */
-export function upsertTaskDispatchedState(
-  raw: unknown,
-  value: TaskDispatchedPayload,
-  now = Date.now()
-): { ok: true; state: Record<string, unknown> } {
-    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
-    const cards = Array.isArray(state.cards) ? state.cards.filter((c) => c && typeof c === 'object') as Record<string, unknown>[] : []
-    const index = cards.findIndex((card) => card.taskId === value.taskId || card.id === value.taskId)
-    const column = value.status === 'working' ? 'working' : value.status === 'review' ? 'review' : value.status === 'done' ? 'done' : 'backlog'
-    const reviewStatus = value.status === 'blocked' ? 'blocked' : value.status === 'review' ? 'waiting' : value.status === 'done' ? 'done' : null
-    const base = index >= 0 ? cards[index] : {}
-    const card: Record<string, unknown> = {
-      ...base,
-      id: value.taskId,
-      taskId: value.taskId,
-      title: value.title,
-      prompt: typeof base.prompt === 'string' ? base.prompt : value.title,
-      agent: value.agent?.trim() || (typeof base.agent === 'string' ? base.agent : ''),
-      model: typeof base.model === 'string' ? base.model : '',
-      effort: typeof base.effort === 'string' ? base.effort : '',
-      parallel: base.parallel !== false,
-      dependsOn: value.dependsOn ?? (Array.isArray(base.dependsOn) ? base.dependsOn : []),
-      targetFiles: Array.isArray(base.targetFiles) ? base.targetFiles : [],
-      column,
-      pickupState: typeof base.pickupState === 'string' ? base.pickupState : 'idle',
-      reviewStatus,
-      creatorId: value.creatorId,
-      assigneeId: value.assigneeId,
-      creatorKind: value.creatorKind,
-      creatorLabel: value.creatorLabel ?? null,
-      creatorColor: value.creatorColor ?? null,
-      taskStatus: value.status,
-      dispatchedUpdatedAt: value.updatedAt,
-      createdAt: typeof base.createdAt === 'number' ? base.createdAt : now,
-      updatedAt: now
-    }
-    if (index >= 0) cards[index] = card
-    else cards.push(card)
-    return { ok: true, state: { version: 1, cards, updatedAt: now } }
-  }
-
 /** Claude Code's file-writing and file-reading tools (the names Orca's hook reports for it). */
 const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit'])
 const READ_TOOLS = new Set(['read', 'notebookread'])
@@ -984,28 +885,6 @@ export default function activate(orca: WorkerApi): void {
     } catch {
       // ignore
     }
-  })
-
-  // Approved task dispatches update exactly one card by taskId. No title matching or fallback status.
-  orca.events.on('task.dispatched', (payload) => {
-    void (async () => {
-      try {
-        if (orca.grantedCapabilities && !orca.grantedCapabilities.includes('storage:own')) {
-          orca.log('task.dispatched: missing capability: storage:own')
-          return
-        }
-        const parsed = parseTaskDispatched(payload)
-        if (!parsed.ok) {
-          orca.log(`task.dispatched: ${parsed.error}`)
-          return
-        }
-        const res = (await orca.host.call('storage.get', { key: BOARD_KEY })) as { value?: unknown } | null
-        const updated = upsertTaskDispatchedState(res?.value ?? null, parsed.value)
-        await orca.host.call('storage.set', { key: BOARD_KEY, value: updated.state as Json })
-      } catch (error) {
-        orca.log(`task.dispatched failed: ${(error as CodedError).code ?? 'error'}: ${(error as Error).message ?? ''}`)
-      }
-    })()
   })
 
   // What each agent's latest run did, for the message above its character. Counts only.

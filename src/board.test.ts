@@ -1,53 +1,81 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState, syncCardWithOrca, upsertTaskDispatchedCard } from './board.ts'
+import {
+  buildFinalPrompt,
+  getBlockingDeps,
+  getTargetFileConflicts,
+  parseBatchJson,
+  parseWorkspaceCreated,
+  renderMarkdown,
+  sanitizeBoardState,
+  syncCardWithOrca,
+  syncWorkspaceCardWithOrca,
+  upsertWorkspaceCreatedCard
+} from './board.ts'
 import { agentSessionsFrom, buildWorktreeSelectors, installedAgentsFrom, modelsFrom, projectsFrom } from './worker.ts'
 
 describe('任務白板核心邏輯', () => {
-  it('task.dispatched 以 taskId 建立或更新單一卡，不依標題做重複合併', () => {
+  it('workspace.created creates one card keyed by Orca IDs without inventing agent or creator data', () => {
+    const snapshot = parseWorkspaceCreated({
+      workspaceId: 'workspace-7',
+      taskId: 'task-7',
+      path: 'D:\\work\\auth-refactor',
+      branch: 'feature/auth'
+    })
+    assert.deepEqual(snapshot, {
+      workspaceId: 'workspace-7',
+      workspaceName: 'auth-refactor',
+      title: 'auth-refactor',
+      branch: 'feature/auth',
+      taskId: 'task-7',
+      agent: undefined,
+      creatorId: undefined,
+      creatorKind: undefined,
+      creatorLabel: undefined
+    })
     const state = { version: 1 as const, cards: [] as any[], updatedAt: 1 }
-    upsertTaskDispatchedCard(state, {
-      taskId: 'task-7',
-      title: '首次標題',
-      creatorId: 'runtime-user',
-      assigneeId: 'runtime-agent',
-      creatorKind: 'user',
-      status: 'queued',
-      updatedAt: '2026-12-17T07:00:00Z',
-      dependsOn: ['task-1']
-    }, 10)
-    upsertTaskDispatchedCard(state, {
-      taskId: 'task-7',
-      title: '完全不同的新標題',
-      creatorId: 'runtime-user',
-      assigneeId: 'runtime-agent',
-      creatorKind: 'unknown',
-      status: 'working',
-      updatedAt: '2026-12-17T07:01:00Z'
-    }, 20)
+    const first = upsertWorkspaceCreatedCard(state, snapshot!, 10)
+    assert.equal(first.created, true)
+    assert.equal(first.card.agent, '')
+    assert.equal(first.card.createdBy, null)
+    assert.equal(first.card.creatorKind, null)
+    assert.equal(first.card.id, 'task-7')
+    assert.equal(sanitizeBoardState(state).cards[0].agent, '')
+
+    const duplicate = upsertWorkspaceCreatedCard(state, { ...snapshot!, title: 'different event title' }, 20)
+    assert.equal(duplicate.created, false)
     assert.equal(state.cards.length, 1)
-    assert.equal(state.cards[0].id, 'task-7')
-    assert.equal(state.cards[0].title, '完全不同的新標題')
-    assert.equal(state.cards[0].taskStatus, 'working')
-    assert.equal(state.cards[0].creatorKind, 'unknown')
   })
 
-  it('缺少 agent、label、color 時不產生預設或虛構身份資訊', () => {
+  it('deduplicates task and workspace events and accepts only reported creator and agent fields', () => {
     const state = { version: 1 as const, cards: [] as any[], updatedAt: 1 }
-    upsertTaskDispatchedCard(state, {
-      taskId: 'task-8',
-      title: '無額外標籤',
-      creatorId: 'creator-1',
-      assigneeId: 'assignee-1',
-      creatorKind: 'unknown',
-      status: 'blocked',
-      updatedAt: '2026-12-17T07:02:00Z'
-    }, 30)
-    const card = state.cards[0]
-    assert.equal(card.agent, '')
-    assert.equal(card.creatorLabel, null)
-    assert.equal(card.creatorColor, null)
-    assert.equal(card.reviewStatus, 'blocked')
+    const created = parseWorkspaceCreated({
+      workspaceId: 'workspace-8',
+      task: { id: 'task-8', title: 'Task title', creatorId: 'user-1', creatorKind: 'user', creatorLabel: 'Sam', agent: 'codex' }
+    })
+    assert.ok(created)
+    const first = upsertWorkspaceCreatedCard(state, created, 10)
+    const duplicate = upsertWorkspaceCreatedCard(state, { ...created, workspaceId: 'workspace-8b' }, 20)
+    assert.equal(first.created, true)
+    assert.equal(duplicate.created, false)
+    assert.equal(state.cards.length, 1)
+    assert.equal(duplicate.card.creatorId, 'user-1')
+    assert.equal(duplicate.card.agent, 'codex')
+  })
+
+  it('workspace-created cards follow matched agent status and retain unknown role when none is reported', () => {
+    const state = { version: 1 as const, cards: [] as any[], updatedAt: 1 }
+    const parsed = parseWorkspaceCreated({ workspaceId: 'workspace-9', name: 'queue-worker' })
+    assert.ok(parsed)
+    const { card } = upsertWorkspaceCreatedCard(state, parsed, 10)
+    assert.equal(syncWorkspaceCardWithOrca(card, { status: 'working', role: null, task: 'Building queue' }), true)
+    assert.equal(card.orcaStatus, 'working')
+    assert.equal(card.column, 'backlog')
+    assert.equal(card.executionRole, undefined)
+    assert.equal(card.orcaTaskText, 'Building queue')
+    assert.equal(syncWorkspaceCardWithOrca(card, { status: 'blocked', role: 'codex' }), true)
+    assert.equal(card.orcaStatus, 'blocked')
+    assert.equal(card.executionRole, 'codex')
   })
   it('批次匯入 JSON：自動剝除 ```json 圍欄並預設放入 backlog', () => {
     const raw = '```json\n[\n  {"id":"T-01","title":"建立驗證","agent":"Claude","depends_on":[],"target_files":["src/auth.ts"],"description":"補齊 JWT"}\n]\n```'

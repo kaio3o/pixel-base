@@ -7,9 +7,12 @@ import {
   buildFinalPrompt,
   emptyBoard,
   getBlockingDeps,
+  parseWorkspaceCreated,
   sanitizeBoardState,
   slugifyWorktreeName,
-  syncCardWithOrca
+  syncCardWithOrca,
+  syncWorkspaceCardWithOrca,
+  upsertWorkspaceCreatedCard
 } from './board'
 import type { BoardCard, BoardState, ReviewStatus } from './board'
 import { BoardOverlay } from './board-ui'
@@ -1122,6 +1125,7 @@ async function startLive(h: HostLike): Promise<void> {
     void refreshRuns() // a state change usually means a run just started or ended
     kick()
   }
+  f.onWorkspaceCreated = handleWorkspaceCreated
   await f.start()
   updateStatus()
   void refreshUsage()
@@ -1162,8 +1166,12 @@ const BOARD_LOCAL_KEY = 'pixel-base.board.v1'
 const BOARD_TIMEOUT_MS = 45 * 60 * 1000
 let boardState: BoardState = loadLocalBoard()
 let boardSaveTimer: ReturnType<typeof setTimeout> | undefined
+let boardHydrated = false
 const reviewingCards = new Set<string>()
 const launchingCards = new Set<string>()
+const workspaceArrivalQueue = new Set<string>()
+const workspaceArrivalInFlight = new Set<string>()
+const pendingWorkspaceCreatedEvents: unknown[] = []
 
 function loadLocalBoard(): BoardState {
   try {
@@ -1194,6 +1202,71 @@ function saveBoard(): void {
   }, 300)
 }
 
+function handleWorkspaceCreated(payload: unknown): void {
+  if (demoOn) return
+  if (!boardHydrated) {
+    pendingWorkspaceCreatedEvents.push(payload)
+    return
+  }
+  const snapshot = parseWorkspaceCreated(payload)
+  if (!snapshot) return
+  const existing = boardState.cards.find(
+    (card) => card.workspaceId === snapshot.workspaceId || (snapshot.taskId && card.taskId === snapshot.taskId)
+  )
+  const wasWorkspaceCreated = existing?.workspaceCreated === true
+  const result = upsertWorkspaceCreatedCard(boardState, snapshot)
+  if (result.changed) saveBoard()
+  if (result.created || !wasWorkspaceCreated) {
+    workspaceArrivalQueue.add(result.card.id)
+    triggerWorkspaceCreatedMissions()
+  }
+}
+
+function triggerWorkspaceCreatedMissions(): void {
+  if (boardUi.isOpen || !feed) return
+  for (const cardId of [...workspaceArrivalQueue]) {
+    if (workspaceArrivalInFlight.has(cardId)) continue
+    const card = boardState.cards.find((item) => item.id === cardId && item.workspaceCreated)
+    workspaceArrivalQueue.delete(cardId)
+    if (!card) continue
+
+    const liveChar = feed.views(Date.now() + clockOffset).find(
+      (view) => view.workspaceId === card.workspaceId && sim.chars.has(view.key) && !sim.chars.get(view.key)?.boardMission
+    )
+    const assigned = card.assignedCharId && sim.chars.has(card.assignedCharId) ? card.assignedCharId : null
+    const charId = assigned ?? liveChar?.key ?? pickCharForCard(card)
+    const temporary = charId.startsWith('board-')
+    card.assignedCharId = charId
+    workspaceArrivalInFlight.add(cardId)
+    const started = sim.sendToWhiteboard(
+      charId,
+      {
+        kind: 'pickup',
+        cardId,
+        onAtBoard: () => {},
+        onSeated: () => {
+          workspaceArrivalInFlight.delete(cardId)
+          if (temporary) {
+            sim.remove(charId)
+            if (card.assignedCharId === charId) card.assignedCharId = null
+          }
+          saveBoard()
+        }
+      },
+      1.0
+    )
+    if (started) {
+      saveBoard()
+      kick()
+    } else {
+      workspaceArrivalInFlight.delete(cardId)
+      if (temporary) sim.remove(charId)
+      card.assignedCharId = null
+      saveBoard()
+    }
+  }
+}
+
 async function hydrateBoardFromWorker(): Promise<void> {
   if (!host) return
   try {
@@ -1212,6 +1285,9 @@ async function hydrateBoardFromWorker(): Promise<void> {
     }
   } catch {
     // 使用本機狀態
+  } finally {
+    boardHydrated = true
+    for (const payload of pendingWorkspaceCreatedEvents.splice(0)) handleWorkspaceCreated(payload)
   }
 }
 
@@ -1492,12 +1568,16 @@ function syncBoardWithLive(now: number): void {
   const views = feed.views(now)
   let mutated = false
   for (const card of boardState.cards) {
-    if (card.column !== 'working') continue
+    const workspaceCreated = card.workspaceCreated === true
+    if (!workspaceCreated && card.column !== 'working') continue
     // 小人還在走回座位或 launchAgent 尚未完成前，不可誤判為已完成
-    if (!card.launchedAt) continue
+    if (!workspaceCreated && !card.launchedAt) continue
 
     const hasExactHandle = Boolean(card.terminalId || card.sessionId)
-    const match = hasExactHandle
+    const match = workspaceCreated
+      ? views.find((v) => card.taskId && v.taskId === card.taskId) ??
+        views.find((v) => card.workspaceId && v.workspaceId === card.workspaceId && (!card.taskId || !v.taskId))
+      : hasExactHandle
       ? views.find((v) => (card.terminalId && v.terminalId === card.terminalId) || (card.sessionId && v.key === card.sessionId))
       : views.find(
           (v) =>
@@ -1507,15 +1587,42 @@ function syncBoardWithLive(now: number): void {
         )
 
     if (match) {
-      if (
-        syncCardWithOrca(card, {
+      const previousColumn = card.column
+      const statusChanged = workspaceCreated
+        ? syncWorkspaceCardWithOrca(card, {
+            taskId: match.taskId,
+            role: match.kind === 'agent' ? null : match.kind,
+            status: match.raw,
+            task: match.task,
+            title: match.title
+          })
+        : syncCardWithOrca(card, {
           role: match.kind === 'agent' ? null : match.kind,
           status: match.raw,
           task: match.task,
           title: match.title
         })
-      ) {
+      if (statusChanged) {
         mutated = true
+      }
+      if (workspaceCreated) {
+        if (match.raw === 'working') {
+          if (card.column !== 'working') {
+            card.column = 'working'
+            card.reviewStatus = null
+            mutated = true
+          }
+        } else if (previousColumn === 'working') {
+          triggerCardReview(card, match.key, match.raw)
+        } else {
+          const nextColumn = match.raw === 'done' ? 'done' : 'review'
+          const nextReview: ReviewStatus = match.raw === 'done' ? 'done' : match.raw === 'blocked' ? 'blocked' : 'waiting'
+          if (card.column !== nextColumn || card.reviewStatus !== nextReview) {
+            card.column = nextColumn
+            card.reviewStatus = nextReview
+            mutated = true
+          }
+        }
       }
       if (!card.terminalId && match.terminalId) {
         card.terminalId = match.terminalId
@@ -1529,11 +1636,11 @@ function syncBoardWithLive(now: number): void {
         card.assignedCharId = match.key
         mutated = true
       }
-      const elapsed = now - card.launchedAt
-      if (elapsed > 3000 && match.since >= card.launchedAt - 1500 && (match.raw === 'done' || match.raw === 'waiting' || match.raw === 'blocked')) {
+      const elapsed = card.launchedAt ? now - card.launchedAt : 0
+      if (!workspaceCreated && elapsed > 3000 && match.since >= card.launchedAt! - 1500 && (match.raw === 'done' || match.raw === 'waiting' || match.raw === 'blocked')) {
         triggerCardReview(card, match.key, match.raw)
       }
-    } else if (now - card.launchedAt > BOARD_TIMEOUT_MS) {
+    } else if (!workspaceCreated && now - card.launchedAt! > BOARD_TIMEOUT_MS) {
       triggerCardReview(card, card.assignedCharId ?? null, 'timeout')
     }
   }
@@ -1542,7 +1649,10 @@ function syncBoardWithLive(now: number): void {
 
 const boardUi = new BoardOverlay({
   onClose: () => {
-    setTimeout(() => triggerPendingPickups(), 300)
+    setTimeout(() => {
+      triggerWorkspaceCreatedMissions()
+      triggerPendingPickups()
+    }, 300)
   },
   onChange: () => {
     saveBoard()

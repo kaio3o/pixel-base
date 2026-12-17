@@ -8,6 +8,7 @@
 
 import { STATUS_COLOR } from './character'
 import type { VisualStatus } from './character'
+import { onDesksChange } from './rooms'
 
 export type OrcaState = 'working' | 'blocked' | 'waiting' | 'done'
 
@@ -169,11 +170,33 @@ export class AgentFeed {
   private counter = 0
   /** 舊版 Orca 的 agents.list 不支援 workspaceId 參數，偵測到 invalid_params 後降級為全域查詢。 */
   private supportsWorkspaceScope = true
+  private _deskCount: number | (() => number)
 
   constructor(
     private readonly orca: HostLike,
-    private readonly deskCount: number
-  ) {}
+    deskCount: number | (() => number)
+  ) {
+    this._deskCount = deskCount
+  }
+
+  /** 目前可用的桌位（角色）上限。 */
+  get deskCount(): number {
+    const raw = typeof this._deskCount === 'function' ? this._deskCount() : this._deskCount
+    return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0
+  }
+
+  /** 更新可用桌位上限（可傳數字或 getter），並重新分配既有 Agent 的桌位。 */
+  setDeskCount(count: number | (() => number)): void {
+    const prev = this.deskCount
+    this._deskCount = count
+    const changed = this.assignDesks()
+    if (changed || this.deskCount !== prev) this.onChange()
+  }
+
+  /** 依目前桌位上限重新分配桌位，若有變動則觸發 onChange。 */
+  syncDeskCount(): void {
+    if (this.assignDesks()) this.onChange()
+  }
 
   /** Subscribes and loads the first list. Resolves false when this Orca cannot list agents. */
   async start(): Promise<boolean> {
@@ -203,6 +226,9 @@ export class AgentFeed {
       // No agent:read approval for events: fall back to polling faster.
       this.eventsOk = false
       for (const d of this.disposers.splice(0)) d()
+    }
+    if (typeof this._deskCount === 'function') {
+      this.disposers.push(onDesksChange(() => this.syncDeskCount()))
     }
     this.poll = setInterval(() => {
       if (!document.hidden) this.scheduleRefresh()
@@ -337,14 +363,23 @@ export class AgentFeed {
    * When the office is full, an agent that is busy (working / waiting / blocked) takes the desk of
    * the agent that has been idle the longest, so the people doing something are always visible.
    */
-  private assignDesks(): void {
+  private assignDesks(): boolean {
+    const limit = this.deskCount
+    let changed = false
+    // 桌位上限縮減時先釋放越界桌號，交由下方邏輯重新分配（優先保留給忙碌中的 Agent）
+    for (const r of this.recs.values()) {
+      if (r.deskIndex >= limit) {
+        r.deskIndex = -1
+        changed = true
+      }
+    }
     const used = new Set<number>()
     for (const r of this.recs.values()) if (r.deskIndex >= 0) used.add(r.deskIndex)
     const busy = (r: Rec): boolean => r.raw !== 'done'
     const waiting = [...this.recs.values()].filter((r) => r.deskIndex < 0).sort((a, b) => Number(busy(b)) - Number(busy(a)) || a.order - b.order)
     for (const r of waiting) {
       let desk = -1
-      for (let i = 0; i < this.deskCount; i++) {
+      for (let i = 0; i < limit; i++) {
         if (!used.has(i)) {
           desk = i
           break
@@ -355,13 +390,16 @@ export class AgentFeed {
         if (victim) {
           desk = victim.deskIndex
           victim.deskIndex = -1
+          changed = true
         }
       }
       if (desk >= 0) {
         r.deskIndex = desk
         used.add(desk)
+        changed = true
       }
     }
+    return changed
   }
 
   get count(): number {

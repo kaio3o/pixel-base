@@ -14,6 +14,17 @@ export function project(gx: number, gy: number, gz = 0): Pt {
   return { x: (gx - gy) * (TILE_W / 2), y: (gx + gy) * (TILE_H / 2) - gz }
 }
 
+/** World pixel position -> grid coordinates, optionally snapped to a grid interval. */
+export function unproject(wx: number, wy: number, ox = 0, oy = 0, snap = 0.5): Pt {
+  const x = wx - ox
+  const y = wy - oy
+  const gx = (x / (TILE_W / 2) + y / (TILE_H / 2)) / 2
+  const gy = (y / (TILE_H / 2) - x / (TILE_W / 2)) / 2
+  return snap > 0
+    ? { x: Math.round(gx / snap) * snap, y: Math.round(gy / snap) * snap }
+    : { x: gx, y: gy }
+}
+
 /** Fill a convex polygon with a scanline rasteriser that samples pixel centres. */
 export function fillPoly(ctx: CanvasRenderingContext2D, pts: Pt[], color: string): void {
   ctx.fillStyle = color

@@ -131,6 +131,10 @@ export class World {
           const dotCol = card.reviewStatus === 'blocked' ? '#ef4444' : '#facc15'
           fillWallY(ctx, 0, gx1 - 0.12, gx1 - 0.02, noteTop - 1.2, noteTop - 0.3, dotCol)
         }
+        if (card.orcaStatus) {
+          const stateColor = card.orcaStatus === 'done' ? STATUS_COLOR.completed : STATUS_COLOR[card.orcaStatus]
+          fillWallY(ctx, 0, gx0 + 0.03, gx0 + 0.13, noteBot + 0.25, noteBot + 0.95, stateColor)
+        }
         drawn++
       })
     })

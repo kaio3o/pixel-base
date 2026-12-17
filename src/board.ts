@@ -6,6 +6,8 @@ export type PickupState = 'idle' | 'preparing' | 'pending_pickup' | 'walking_pic
 
 export type ReviewStatus = 'done' | 'waiting' | 'blocked' | 'timeout' | null
 
+export type OrcaTaskStatus = 'working' | 'blocked' | 'waiting' | 'done'
+
 export type WorkspaceMode = 'auto' | 'existing'
 
 export interface BoardCard {
@@ -35,6 +37,12 @@ export interface BoardCard {
   surface?: '' | 'chat' | 'terminal'
   project?: string | null
   assignedCharId?: string | null
+  /** Orca-reported task creator, when a future dispatch source provides one. */
+  createdBy?: string | null
+  /** Selected at dispatch, then replaced by the agent kind reported by Orca. */
+  executionRole?: string | null
+  orcaStatus?: OrcaTaskStatus | null
+  orcaTaskText?: string | null
   createdAt: number
   updatedAt: number
   startedAt?: number
@@ -137,6 +145,33 @@ export function makeCardId(existing: readonly BoardCard[]): string {
     if (!used.has(id)) return id
   }
   return `T-${Date.now().toString(36)}`
+}
+
+export interface OrcaTaskSnapshot {
+  role?: string | null
+  status: OrcaTaskStatus
+  task?: string | null
+  title?: string | null
+}
+
+/** Copies only role/status/task text reported by the matched Orca agent into its board card. */
+export function syncCardWithOrca(card: BoardCard, snapshot: OrcaTaskSnapshot): boolean {
+  let changed = false
+  const taskText = snapshot.task?.trim() || snapshot.title?.trim() || null
+  const role = snapshot.role?.trim()
+  if (role && role !== card.executionRole) {
+    card.executionRole = role
+    changed = true
+  }
+  if (snapshot.status !== (card.orcaStatus ?? null)) {
+    card.orcaStatus = snapshot.status
+    changed = true
+  }
+  if (taskText !== (card.orcaTaskText ?? null)) {
+    card.orcaTaskText = taskText
+    changed = true
+  }
+  return changed
 }
 
 export function emptyBoard(): BoardState {
@@ -473,6 +508,10 @@ export function sanitizeBoardState(raw: unknown): BoardState {
       surface: o.surface === 'chat' || o.surface === 'terminal' ? o.surface : '',
       project: typeof o.project === 'string' ? o.project : null,
       assignedCharId: typeof o.assignedCharId === 'string' ? o.assignedCharId : null,
+      createdBy: typeof o.createdBy === 'string' && o.createdBy.trim() ? o.createdBy.trim() : null,
+      executionRole: typeof o.executionRole === 'string' && o.executionRole.trim() ? o.executionRole.trim() : null,
+      orcaStatus: o.orcaStatus === 'working' || o.orcaStatus === 'blocked' || o.orcaStatus === 'waiting' || o.orcaStatus === 'done' ? o.orcaStatus : null,
+      orcaTaskText: typeof o.orcaTaskText === 'string' && o.orcaTaskText.trim() ? o.orcaTaskText.trim() : null,
       createdAt: typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : Date.now(),
       updatedAt: typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : Date.now(),
       startedAt: typeof o.startedAt === 'number' && Number.isFinite(o.startedAt) ? o.startedAt : undefined,

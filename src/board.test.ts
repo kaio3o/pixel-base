@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState } from './board.ts'
+import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState, syncCardWithOrca } from './board.ts'
 import { agentSessionsFrom, buildWorktreeSelectors, installedAgentsFrom, modelsFrom, projectsFrom } from './worker.ts'
 
 describe('任務白板核心邏輯', () => {
@@ -88,6 +88,37 @@ describe('任務白板核心邏輯', () => {
       cards: [{ id: 'X', title: '測', column: 'ready', pickupState: 'walking_pickup' }]
     })
     assert.equal(restored.cards[0].pickupState, 'pending_pickup')
+  })
+
+  it('Orca 狀態同步只更新已配對任務的回報文字與執行角色，不補造建立者', () => {
+    const { cards } = parseBatchJson(JSON.stringify([{ id: 'T-10', title: '更新白板' }]), [])
+    const card = cards[0]
+    assert.equal(card.createdBy, undefined)
+    assert.equal(syncCardWithOrca(card, { role: 'claude-code', status: 'working', task: '調整白板繪製' }), true)
+    assert.equal(card.executionRole, 'claude-code')
+    assert.equal(card.orcaStatus, 'working')
+    assert.equal(card.orcaTaskText, '調整白板繪製')
+    assert.equal(card.createdBy, undefined)
+    assert.equal(syncCardWithOrca(card, { role: 'claude-code', status: 'working', task: '調整白板繪製' }), false)
+    assert.equal(syncCardWithOrca(card, { status: 'waiting', title: '等候確認' }), true)
+    assert.equal(card.executionRole, 'claude-code')
+    assert.equal(card.orcaStatus, 'waiting')
+    assert.equal(card.orcaTaskText, '等候確認')
+  })
+
+  it('sanitizeBoardState 只保留有效 Orca 狀態並還原已存身份/任務文字', () => {
+    const restored = sanitizeBoardState({
+      cards: [
+        { id: 'valid', createdBy: 'runtime user', executionRole: 'codex', orcaStatus: 'blocked', orcaTaskText: '修復測試' },
+        { id: 'invalid', orcaStatus: 'thinking', orcaTaskText: '  ' }
+      ]
+    })
+    assert.equal(restored.cards[0].createdBy, 'runtime user')
+    assert.equal(restored.cards[0].executionRole, 'codex')
+    assert.equal(restored.cards[0].orcaStatus, 'blocked')
+    assert.equal(restored.cards[0].orcaTaskText, '修復測試')
+    assert.equal(restored.cards[1].orcaStatus, null)
+    assert.equal(restored.cards[1].orcaTaskText, null)
   })
 
   it('批次匯入 JSON 若帶入 workspaceId / workspaceName，會標記為延續既有 Worktree', () => {

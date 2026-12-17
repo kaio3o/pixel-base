@@ -8,7 +8,8 @@ import {
   emptyBoard,
   getBlockingDeps,
   sanitizeBoardState,
-  slugifyWorktreeName
+  slugifyWorktreeName,
+  syncCardWithOrca
 } from './board'
 import type { BoardCard, BoardState, ReviewStatus } from './board'
 import { BoardOverlay } from './board-ui'
@@ -1353,6 +1354,9 @@ function triggerPendingPickups(): void {
             card.pickupState = 'idle'
             card.reviewStatus = null
             card.startedAt = Date.now()
+            card.orcaStatus = null
+            card.orcaTaskText = null
+            card.executionRole = null
             // 尚未真正啟動 Agent，清空舊 handle 與 launchedAt，避免走回座位期間誤判舊 session 為已完成
             card.launchedAt = undefined
             card.terminalId = null
@@ -1427,6 +1431,7 @@ async function launchCardAgent(card: BoardCard, charId: string): Promise<void> {
     card.terminalId = res.terminalId ?? card.terminalId ?? null
     card.sessionId = res.sessionId ?? card.sessionId ?? null
     card.launchedAt = Date.now()
+    card.executionRole = card.agent
     card.pickupError = undefined
     saveBoard()
     const okMsg = `已於 ${card.workspaceName || 'Worktree'} 啟動 ${agentLabel(card.agent)}${card.targetSessionId ? '（續聊既有對話）' : ''}`
@@ -1502,6 +1507,16 @@ function syncBoardWithLive(now: number): void {
         )
 
     if (match) {
+      if (
+        syncCardWithOrca(card, {
+          role: match.kind === 'agent' ? null : match.kind,
+          status: match.raw,
+          task: match.task,
+          title: match.title
+        })
+      ) {
+        mutated = true
+      }
       if (!card.terminalId && match.terminalId) {
         card.terminalId = match.terminalId
         mutated = true
@@ -1619,6 +1634,9 @@ const boardUi = new BoardOverlay({
     card.terminalId = null
     card.sessionId = null
     card.assignedCharId = null
+    card.executionRole = null
+    card.orcaStatus = null
+    card.orcaTaskText = null
     card.startedAt = undefined
     card.launchedAt = undefined
     if (removeWorktree) {

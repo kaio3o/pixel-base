@@ -7,6 +7,7 @@ import {
   agentColor,
   agentLabel,
   getBlockingDeps,
+  wouldCreateCycle,
   getTargetFileConflicts,
   makeCardId,
   parseBatchJson,
@@ -15,6 +16,7 @@ import {
 } from './board'
 import type { BoardCard, BoardColumn } from './board'
 import type { WorkspaceInfo } from './feed'
+import { renderDag } from './dag-view'
 import { CustomSelect, closeActiveCustomSelect } from './custom-select'
 
 export interface AgentOption {
@@ -93,6 +95,8 @@ function byId<T extends HTMLElement>(id: string): T {
 export class BoardOverlay {
   private readonly root = byId<HTMLDivElement>('boardOverlay')
   private readonly colsEl = byId<HTMLDivElement>('boardCols')
+  private readonly viewToggle = byId<HTMLButtonElement>('boardViewToggle')
+  private dagMode = false
   private readonly summaryEl = byId<HTMLSpanElement>('boardSummary')
   private readonly noticeEl = byId<HTMLDivElement>('boardNotice')
   private readonly closeBtn = byId<HTMLButtonElement>('boardClose')
@@ -133,6 +137,8 @@ export class BoardOverlay {
   private readonly fWsRefresh = byId<HTMLButtonElement>('bfWsRefresh')
   private readonly fFiles = byId<HTMLTextAreaElement>('bfFiles')
   private readonly fDeps = byId<HTMLDivElement>('bfDeps')
+  private readonly fAutoStart = byId<HTMLInputElement>('bfAutoStart')
+  private readonly fAutoAccept = byId<HTMLInputElement>('bfAutoAccept')
   private readonly fMetaWrap = byId<HTMLDivElement>('bfMetaWrap')
   private readonly fMeta = byId<HTMLDivElement>('bfMeta')
   private readonly fErr = byId<HTMLDivElement>('bfErr')
@@ -330,7 +336,37 @@ export class BoardOverlay {
     if (conflictCount > 0) parts.push(`⚠️ 路徑衝突 ${conflictCount} 張`)
     this.summaryEl.textContent = parts.join(' · ')
 
+    this.viewToggle.textContent = this.dagMode ? '▦ 看板視圖' : '🕸 DAG 視圖'
+    this.viewToggle.onclick = () => {
+      this.dagMode = !this.dagMode
+      this.render()
+    }
     this.colsEl.replaceChildren()
+    if (this.dagMode) {
+      this.colsEl.append(
+        renderDag(this.cards, {
+          onOpen: (id) => this.openEdit(id),
+          onLink: (from, to) => {
+            const target = this.cards.find((c) => c.id === to)
+            if (!target) return
+            target.dependsOn = [...target.dependsOn, from]
+            target.updatedAt = Date.now()
+            this.cb.onChange()
+            this.render()
+          },
+          onUnlink: (from, to) => {
+            const target = this.cards.find((c) => c.id === to)
+            if (!target) return
+            target.dependsOn = target.dependsOn.filter((d) => d !== from)
+            target.updatedAt = Date.now()
+            this.cb.onChange()
+            this.render()
+          },
+          onNotice: (msg) => this.showNotice(msg, 'warn')
+        })
+      )
+      return
+    }
     for (const col of BOARD_COLUMNS) {
       const colCards = this.cards.filter((c) => c.column === col.id)
       const sec = document.createElement('section')
@@ -636,6 +672,7 @@ export class BoardOverlay {
     if (target === 'backlog') {
       card.pickupState = 'idle'
       card.pickupError = undefined
+      card.autoStart = false // 拖回待命 = 取消自動啟動，避免被立刻重新排入
     } else if (target === 'ready') {
       card.reviewStatus = null
       this.cb.onMoveToReady(card)
@@ -982,6 +1019,8 @@ export class BoardOverlay {
     this.setPromptPreview(false)
     this.fColumn.value = card.column
     this.fFiles.value = card.targetFiles.join('\n')
+    this.fAutoStart.checked = card.autoStart === true
+    this.fAutoAccept.checked = card.autoAccept === true
     this.renderAgentSelect(card.agent)
 
     // 渲染相依卡片勾選清單
@@ -1001,6 +1040,11 @@ export class BoardOverlay {
         chk.type = 'checkbox'
         chk.value = other.id
         chk.checked = card.dependsOn.includes(other.id)
+        // 勾了會形成環（對方直接或間接依賴本卡）就禁用
+        if (!chk.checked && wouldCreateCycle(this.cards, card.id, other.id)) {
+          chk.disabled = true
+          lbl.title = '會形成循環相依'
+        }
         const idBadge = document.createElement('span')
         idBadge.className = 'b-dep-id'
         idBadge.textContent = other.id
@@ -1386,7 +1430,10 @@ export class BoardOverlay {
     card.model = this.fModel.value === '__custom__' ? this.fModelCustom.value.trim() : this.fModel.value
     card.effort = this.fEffort.value
     card.targetFiles = files
-    card.dependsOn = deps
+    const without = this.cards.map((c) => (c.id === card.id ? { ...c, dependsOn: [] } : c))
+    card.dependsOn = deps.filter((d) => !wouldCreateCycle(without, card.id, d))
+    card.autoStart = this.fAutoStart.checked
+    card.autoAccept = this.fAutoAccept.checked
 
     // 指定或修正專案
     const pickedProject = this.fProject.value.trim()

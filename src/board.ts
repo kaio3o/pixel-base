@@ -21,7 +21,16 @@ export interface BoardCard {
   model: string
   effort: string
   parallel: boolean
+  /** DAG 邊：本卡依賴的前置卡片 ID */
   dependsOn: string[]
+  /** 前置全部 done 後自動進開始區並啟動（取消方式：拖回待命） */
+  autoStart?: boolean
+  /** Orca 回報 done 時自動驗收進 done（不經人工審核） */
+  autoAccept?: boolean
+  /** 建立 worktree 時的 --base-branch（由 DAG 前置任務的分支推導） */
+  baseBranch?: string | null
+  /** 匯合節點：啟動時請 agent 合併進來的其他前置分支 */
+  mergeBranches?: string[]
   targetFiles: string[]
   column: BoardColumn
   pickupState: PickupState
@@ -376,6 +385,67 @@ export function getBlockingDeps(card: BoardCard, allCards: readonly BoardCard[])
   return blocking
 }
 
+/** 加上 from → to（to 依賴 from）是否會形成環。 */
+export function wouldCreateCycle(cards: readonly BoardCard[], to: string, from: string): boolean {
+  if (to === from) return true
+  const byId = new Map(cards.map((c) => [c.id, c]))
+  const seen = new Set<string>()
+  const stack = [from]
+  while (stack.length) {
+    const id = stack.pop()!
+    if (id === to) return true
+    if (seen.has(id)) continue
+    seen.add(id)
+    stack.push(...(byId.get(id)?.dependsOn ?? []))
+  }
+  return false
+}
+
+/** 最長路徑分層：無前置為 0，其餘為前置最大層 + 1（DAG 視圖的 x 軸）。環上的卡片以已走訪層數收斂。 */
+export function topoLevels(cards: readonly BoardCard[]): Map<string, number> {
+  const byId = new Map(cards.map((c) => [c.id, c]))
+  const memo = new Map<string, number>()
+  const visiting = new Set<string>()
+  const level = (id: string): number => {
+    const known = memo.get(id)
+    if (known !== undefined) return known
+    if (visiting.has(id)) return 0
+    visiting.add(id)
+    let lv = 0
+    for (const dep of byId.get(id)?.dependsOn ?? []) if (byId.has(dep) && dep !== id) lv = Math.max(lv, level(dep) + 1)
+    visiting.delete(id)
+    memo.set(id, lv)
+    return lv
+  }
+  for (const c of cards) level(c.id)
+  return memo
+}
+
+/** 該自動啟動的卡片：待命中、設定 autoStart、有前置且前置全 done。 */
+export function runnable(cards: readonly BoardCard[]): BoardCard[] {
+  return cards.filter((c) => c.column === 'backlog' && c.autoStart && c.dependsOn.length > 0 && getBlockingDeps(c, cards).length === 0)
+}
+
+export type WorktreePlan =
+  | { kind: 'inherit'; from: BoardCard }
+  | { kind: 'new'; baseBranch: string | null; mergeBranches: string[] }
+
+/**
+ * 依 DAG 形狀決定 worktree：無前置 → 新建；單一前置且它只有本卡一個下游 → 沿用其 worktree；
+ * 其餘 → 新建並以前置分支為 base（多前置時其餘分支交給 agent 合併）。
+ */
+export function planWorktree(card: BoardCard, cards: readonly BoardCard[]): WorktreePlan {
+  const deps = card.dependsOn.map((id) => cards.find((c) => c.id === id)).filter((c): c is BoardCard => !!c)
+  if (deps.length === 0) return { kind: 'new', baseBranch: null, mergeBranches: [] }
+  if (deps.length === 1) {
+    const d = deps[0]
+    const siblings = cards.filter((c) => c.dependsOn.includes(d.id))
+    if (siblings.length === 1 && (d.workspaceId || d.workspaceName)) return { kind: 'inherit', from: d }
+  }
+  const branches = deps.map((d) => d.branch).filter((b): b is string => !!b)
+  return { kind: 'new', baseBranch: branches[0] ?? null, mergeBranches: branches.slice(1) }
+}
+
 export interface ConflictInfo {
   withCardIds: string[]
   files: string[]
@@ -465,6 +535,8 @@ export function parseBatchJson(raw: string, existing: readonly BoardCard[]): { c
       effort: typeof o.effort === 'string' ? o.effort.trim().toLowerCase() : '',
       parallel: o.parallel !== false,
       dependsOn: asStringArray(o.depends_on ?? o.dependsOn),
+      autoStart: o.autoStart === true || o.auto_start === true,
+      autoAccept: o.autoAccept === true || o.auto_accept === true,
       targetFiles: asStringArray(o.target_files ?? o.targetFiles),
       column: 'backlog',
       pickupState: 'idle',
@@ -481,6 +553,12 @@ export function parseBatchJson(raw: string, existing: readonly BoardCard[]): { c
     created.push(card)
   }
 
+  // 匯入的相依若會形成環就丟棄該條邊，避免永遠卡死
+  const all = [...existing, ...created]
+  for (const c of created) c.dependsOn = c.dependsOn.filter((d) => {
+    const others = all.map((x) => (x.id === c.id ? { ...x, dependsOn: [] } : x))
+    return !wouldCreateCycle(others, c.id, d)
+  })
   if (created.length === 0) return { cards: [], error: '找不到可匯入的卡片資料' }
   return { cards: created }
 }
@@ -492,6 +570,10 @@ export function buildFinalPrompt(card: BoardCard): string {
   let base = rawBody || title
   if (!card.targetSessionId && title && rawBody && rawBody !== title && !rawBody.startsWith(title) && !rawBody.startsWith(`【${title}】`)) {
     base = `【${title}】\n${rawBody}`
+  }
+  if (card.mergeBranches?.length) {
+    const merges = card.mergeBranches.map((b) => `- ${b}`).join('\n')
+    base += `\n\n【前置分支合併】\n開始前請先將以下分支合併進目前工作樹，有衝突請先解決：\n${merges}`
   }
   if (!card.targetFiles.length) return base
   const list = card.targetFiles.map((f) => `- ${f}`).join('\n')
@@ -654,6 +736,10 @@ export function sanitizeBoardState(raw: unknown): BoardState {
       effort: typeof o.effort === 'string' ? o.effort : '',
       parallel: o.parallel !== false,
       dependsOn: asStringArray(o.dependsOn),
+      autoStart: o.autoStart === true,
+      autoAccept: o.autoAccept === true,
+      baseBranch: typeof o.baseBranch === 'string' && o.baseBranch.trim() ? o.baseBranch.trim() : null,
+      mergeBranches: asStringArray(o.mergeBranches),
       targetFiles: asStringArray(o.targetFiles),
       column: col,
       pickupState: pickup,

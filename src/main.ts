@@ -6,8 +6,12 @@ import {
   agentLabel,
   buildFinalPrompt,
   emptyBoard,
+  makeCardId,
+  normalizeAgent,
   getBlockingDeps,
   parseWorkspaceCreated,
+  planWorktree,
+  runnable,
   sanitizeBoardState,
   slugifyWorktreeName,
   syncCardWithOrca,
@@ -2214,6 +2218,40 @@ function openLogModal(): void {
 
 el<HTMLButtonElement>('openLogs').addEventListener('click', openLogModal)
 el<HTMLButtonElement>('boardLogsBtn').addEventListener('click', openLogModal)
+const ADOPT_ON_KEY = 'pixel-base.board.adopt'
+const ADOPTED_KEY = 'pixel-base.board.adopted'
+let adoptOn = (() => {
+  try {
+    return localStorage.getItem(ADOPT_ON_KEY) !== '0'
+  } catch {
+    return true
+  }
+})()
+/** 已收錄過的對話 key：刪掉便條後不會被同一個還在跑的對話重新收錄。 */
+const adoptedKeys = new Set<string>(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem(ADOPTED_KEY) ?? '[]') as string[]
+    } catch {
+      return []
+    }
+  })()
+)
+
+const adoptBtn = el<HTMLButtonElement>('boardAdoptToggle')
+const refreshAdoptBtn = (): void => {
+  adoptBtn.textContent = adoptOn ? '📌 自動收錄對話：開' : '📌 自動收錄對話：關'
+}
+adoptBtn.addEventListener('click', () => {
+  adoptOn = !adoptOn
+  try {
+    localStorage.setItem(ADOPT_ON_KEY, adoptOn ? '1' : '0')
+  } catch {
+    // ignore
+  }
+  refreshAdoptBtn()
+})
+refreshAdoptBtn()
 el<HTMLButtonElement>('logClose').addEventListener('click', () => (logModal.hidden = true))
 el<HTMLButtonElement>('logClear').addEventListener('click', () => {
   logEntries.length = 0
@@ -2344,6 +2382,7 @@ function loadLocalBoard(): BoardState {
 }
 
 function saveBoard(): void {
+  advanceDag()
   boardState.updatedAt = Date.now()
   world.boardCards = boardState.cards
   if (boardUi.isOpen) boardUi.render()
@@ -2451,66 +2490,49 @@ async function hydrateBoardFromWorker(): Promise<void> {
   }
 }
 
-/** 步驟 A：卡片拖入 ready 時在背景先建立獨立 git worktree 與分支（若指定延續既有 Worktree 則直接沿用）。 */
-async function prepareCardWorktree(card: BoardCard): Promise<void> {
-  // 若指定延續既有 Worktree，嘗試依 workspaceName 補齊 workspaceId，並直接跳過新建流程
-  if (card.workspaceMode === 'existing') {
-    if (!card.workspaceId && card.workspaceName && feed?.workspaces) {
-      const hit = feed.workspaces.find((w) => w.name.toLowerCase() === card.workspaceName!.toLowerCase())
-      if (hit) {
-        card.workspaceId = hit.id
-        card.workspaceName = hit.name
-        card.branch = hit.branch ?? card.branch ?? null
-      }
-    }
-    if (card.workspaceId || demoOn || !host) {
-      card.pickupState = 'pending_pickup'
-      card.pickupError = undefined
-      saveBoard()
-      return
+/**
+ * 步驟 A：卡片進 ready 時只決定 worktree 計畫，不再預建（啟動時才由 launchAgent 一次建好，取消/改錯不留殘骸）。
+ * 指定既有 Worktree 者照用；否則依 DAG 形狀沿用前置的 worktree，或以前置分支為 base 新建。
+ */
+function prepareCardWorktree(card: BoardCard): void {
+  if (card.workspaceMode === 'existing' && !card.workspaceId && card.workspaceName && feed?.workspaces) {
+    const hit = feed.workspaces.find((w) => w.name.toLowerCase() === card.workspaceName!.toLowerCase())
+    if (hit) {
+      card.workspaceId = hit.id
+      card.workspaceName = hit.name
+      card.branch = hit.branch ?? card.branch ?? null
     }
   }
-  if (card.workspaceId || demoOn || !host) {
-    card.pickupState = 'pending_pickup'
-    card.pickupError = undefined
-    saveBoard()
-    return
+  if (!card.workspaceId && !card.workspaceName) {
+    const plan = planWorktree(card, boardState.cards)
+    if (plan.kind === 'inherit') {
+      card.workspaceMode = 'existing'
+      card.workspaceId = plan.from.workspaceId ?? null
+      card.workspaceName = plan.from.workspaceName ?? null
+      card.branch = plan.from.branch ?? null
+      card.project = card.project ?? plan.from.project ?? null
+    } else {
+      card.baseBranch = plan.baseBranch
+      card.mergeBranches = plan.mergeBranches
+    }
   }
-  card.pickupState = 'preparing'
+  card.pickupState = 'pending_pickup'
   card.pickupError = undefined
   saveBoard()
+  if (!boardUi.isOpen || card.autoStart) setTimeout(() => triggerPendingPickups(), 300)
+}
 
-  try {
-    const name = slugifyWorktreeName(card)
-    const project = card.project ?? feed?.workspaces?.find((w) => w.project)?.project ?? ''
-    const res = (await callWorker(
-      'pixel.board.prepareWorktree',
-      {
-        name,
-        project,
-        agent: card.agent
-      },
-      30000
-    )) as { workspaceId?: string | null; workspaceName?: string | null; branch?: string | null }
-    if (card.column !== 'ready') return
-    card.workspaceId = res.workspaceId ?? card.workspaceId ?? null
-    card.workspaceName = res.workspaceName ?? name
-    card.branch = res.branch ?? card.branch ?? null
-    card.pickupState = 'pending_pickup'
-    card.pickupError = undefined
-    saveBoard()
-    if (!boardUi.isOpen) {
-      setTimeout(() => triggerPendingPickups(), 300)
-    }
-  } catch (error) {
-    if (card.column !== 'ready') return
-    // 預建失敗時仍標記為待領取，讓小人領取時走雙軌 fallback（若權限不足則顯示原因）
-    const msg = explain(error)
-    card.pickupState = 'pending_pickup'
-    card.pickupError = msg
-    recordLog('warn', card.id, `預建 Worktree 失敗（領取時將嘗試備援）：${msg}`)
-    boardUi.showNotice(`預建 Worktree 失敗（領取時將嘗試備援）：${msg}`, 'warn')
-    saveBoard()
+/** DAG 自動接續：前置全 done 的 autoStart 卡片進開始區，5 秒緩衝（可拖回待命取消）後自動啟動。 */
+function advanceDag(): void {
+  if (demoOn) return
+  for (const card of runnable(boardState.cards)) {
+    card.column = 'ready'
+    card.pickupState = 'idle'
+    card.updatedAt = Date.now()
+    toast(`前置完成，5 秒後自動啟動 ${card.id}：${card.title}（拖回待命可取消）`)
+    setTimeout(() => {
+      if (card.column === 'ready' && card.pickupState === 'idle') prepareCardWorktree(card)
+    }, 5000)
   }
 }
 
@@ -2563,20 +2585,46 @@ function pickCharForCard(card: BoardCard): string {
   return tempId
 }
 
+/** 卡片離開 ready 進入 working（尚未真正啟動 Agent）。 */
+function startWorking(card: BoardCard): void {
+      card.column = 'working'
+      card.pickupState = 'idle'
+      card.reviewStatus = null
+      card.startedAt = Date.now()
+      card.orcaStatus = null
+      card.orcaTaskText = null
+      card.executionRole = null
+      // 尚未真正啟動 Agent，清空舊 handle 與 launchedAt，避免走回座位期間誤判舊 session 為已完成
+      card.launchedAt = undefined
+      card.terminalId = null
+      card.sessionId = null
+      saveBoard()
+  toast(`${agentLabel(card.agent)} 已領取任務，啟動中：${card.title}`)
+}
+
 /** 步驟 B：關閉白板延遲 300ms 後，觸發對應小人走到白板 (15.75, 0.75) 領取任務並回座啟動 Agent。 */
 function triggerPendingPickups(): void {
-  if (boardUi.isOpen) return
   const readyCards = boardState.cards.filter(
-    (c) => c.column === 'ready' && c.pickupState === 'pending_pickup' && getBlockingDeps(c, boardState.cards).length === 0
+    (c) =>
+      c.column === 'ready' &&
+      c.pickupState === 'pending_pickup' &&
+      getBlockingDeps(c, boardState.cards).length === 0 &&
+      (!boardUi.isOpen || c.autoStart)
   )
   if (readyCards.length === 0) return
 
   readyCards.forEach((card, idx) => {
     setTimeout(() => {
-      if (boardUi.isOpen || card.column !== 'ready' || card.pickupState !== 'pending_pickup') return
+      if (card.column !== 'ready' || card.pickupState !== 'pending_pickup') return
       const charId = pickCharForCard(card)
-      card.pickupState = 'walking_pickup'
       card.assignedCharId = charId
+      if (boardUi.isOpen) {
+        // 白板開著：不走動畫，直接開工並啟動
+        startWorking(card)
+        void launchCardAgent(card, charId)
+        return
+      }
+      card.pickupState = 'walking_pickup'
       saveBoard()
 
       const ok = sim.sendToWhiteboard(
@@ -2586,19 +2634,7 @@ function triggerPendingPickups(): void {
           cardId: card.id,
           onAtBoard: () => {
             if (card.column !== 'ready') return
-            card.column = 'working'
-            card.pickupState = 'idle'
-            card.reviewStatus = null
-            card.startedAt = Date.now()
-            card.orcaStatus = null
-            card.orcaTaskText = null
-            card.executionRole = null
-            // 尚未真正啟動 Agent，清空舊 handle 與 launchedAt，避免走回座位期間誤判舊 session 為已完成
-            card.launchedAt = undefined
-            card.terminalId = null
-            card.sessionId = null
-            saveBoard()
-            toast(`${agentLabel(card.agent)} 已從白板領取任務，正走回座位啟動：${card.title}`)
+            startWorking(card)
           },
           onSeated: () => {
             void launchCardAgent(card, charId)
@@ -2650,6 +2686,7 @@ async function launchCardAgent(card: BoardCard, charId: string): Promise<void> {
         model: card.model,
         effort: card.effort,
         targetSessionId: card.targetSessionId ?? '',
+        baseBranch: card.baseBranch ?? '',
         surface: card.surface ?? '',
         prompt
       },
@@ -2696,10 +2733,16 @@ function triggerCardReview(card: BoardCard, charId: string | null, status: Revie
   const commit = (): void => {
     reviewingCards.delete(card.id)
     if (card.column !== 'working') return
-    card.column = 'review'
+    // shortcut: autoAccept 只看 Orca 回報 done，未檢查測試結果；需要測試把關時改讀 RunTracker 的 test
+    const accepted = card.autoAccept === true && status === 'done'
+    card.column = accepted ? 'done' : 'review'
     card.reviewStatus = status
     card.updatedAt = Date.now()
     saveBoard()
+    if (accepted) {
+      toast(`任務 ${card.id} 已自動驗收完成`)
+      return
+    }
     const label = status === 'waiting' ? '需確認 ?' : status === 'blocked' ? '卡住 !' : status === 'timeout' ? '逾時 !' : '待驗收'
     toast(`任務 ${card.id} 已移入待審核（${label}）`, status === 'blocked' || status === 'timeout')
   }
@@ -2722,11 +2765,66 @@ function triggerCardReview(card: BoardCard, charId: string | null, status: Revie
   else commit()
 }
 
+/** 板外開啟、進行中的對話自動變成「進行中」便條；之後沿用既有的 working 同步流程進審核。 */
+function adoptLiveSessions(views: ReturnType<AgentFeed['views']>): boolean {
+  if (!adoptOn || !boardHydrated) return false
+  // 看板自己正在啟動的 agent 還沒有 handle，此時收錄會重複
+  if (launchingCards.size > 0 || boardState.cards.some((c) => c.column === 'working' && !c.launchedAt && !c.workspaceCreated)) return false
+  let added = false
+  for (const v of views) {
+    if (v.raw === 'done' || adoptedKeys.has(v.key)) continue
+    const known = boardState.cards.some(
+      (c) =>
+        c.sessionId === v.key ||
+        (v.terminalId && c.terminalId === v.terminalId) ||
+        (v.taskId && c.taskId === v.taskId) ||
+        (c.launchedAt && c.workspaceId && v.workspaceId === c.workspaceId && v.since >= c.launchedAt - 1500)
+    )
+    if (known) continue
+    adoptedKeys.add(v.key)
+    const title = (v.title || v.task || v.name || v.key).trim().slice(0, 120)
+    const now = Date.now()
+    boardState.cards.push({
+      id: makeCardId(boardState.cards),
+      title,
+      prompt: v.task || title,
+      agent: v.kind === 'agent' ? '' : normalizeAgent(v.kind),
+      model: '',
+      effort: '',
+      parallel: true,
+      dependsOn: [],
+      targetFiles: [],
+      column: 'working',
+      pickupState: 'idle',
+      reviewStatus: null,
+      workspaceMode: 'existing',
+      workspaceId: v.workspaceId,
+      workspaceName: v.workspaceName || null,
+      terminalId: v.terminalId,
+      sessionId: v.key,
+      assignedCharId: sim.chars.has(v.key) ? v.key : null,
+      startedAt: v.since,
+      launchedAt: v.since,
+      createdAt: now,
+      updatedAt: now
+    })
+    added = true
+  }
+  if (added) {
+    try {
+      localStorage.setItem(ADOPTED_KEY, JSON.stringify([...adoptedKeys].slice(-500)))
+    } catch {
+      // ignore
+    }
+  }
+  return added
+}
+
 /** 將 live Agent 狀態同步至白板上的 working 卡片（步驟 C 監聽與超時判斷）。 */
 function syncBoardWithLive(now: number): void {
   if (demoOn || !feed) return
   const views = feed.views(now)
-  let mutated = false
+  let mutated = adoptLiveSessions(views)
   for (const card of boardState.cards) {
     const workspaceCreated = card.workspaceCreated === true
     if (!workspaceCreated && card.column !== 'working') continue

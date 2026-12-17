@@ -2726,8 +2726,10 @@
             <h1>✎ 團隊任務白板</h1>
             <span id="boardSummary"></span>
             <div class="b-top-actions">
+              <button id="boardViewToggle" type="button" class="b-btn">🕸 DAG 視圖</button>
               <button id="boardAdd" type="button" class="b-btn b-btn-primary">＋ 貼新便條</button>
               <button id="boardImportBtn" type="button" class="b-btn">📥 貼上 JSON 批次匯入</button>
+              <button id="boardAdoptToggle" type="button" class="b-btn" title="外部開啟的對話自動變成便條">📌 自動收錄對話</button>
               <button id="boardLogsBtn" type="button" class="b-btn">📋 紀錄<span id="boardLogBadge" class="log-badge" hidden>0</span></button>
               <button id="boardClose" type="button" class="b-btn b-btn-return">← 返回辦公室</button>
             </div>
@@ -2921,6 +2923,11 @@
             <div class="b-field">
               <label>前置相依任務（dependsOn，未完成前將鎖定）</label>
               <div id="bfDeps" class="b-deps"></div>
+            </div>
+
+            <div class="b-field">
+              <label class="b-dep-opt"><input id="bfAutoStart" type="checkbox" /> <span>前置全完成後自動啟動（5 秒內拖回待命可取消）</span></label>
+              <label class="b-dep-opt"><input id="bfAutoAccept" type="checkbox" /> <span>Agent 回報完成即自動驗收（略過人工審核）</span></label>
             </div>
 
             <div id="bfMetaWrap" class="b-meta-bar" hidden>

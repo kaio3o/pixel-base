@@ -6,6 +6,9 @@ export type PickupState = 'idle' | 'preparing' | 'pending_pickup' | 'walking_pic
 
 export type ReviewStatus = 'done' | 'waiting' | 'blocked' | 'timeout' | null
 
+export type DispatchedTaskStatus = 'queued' | 'working' | 'review' | 'done' | 'blocked'
+export type TaskCreatorKind = 'bot' | 'user' | 'system' | 'unknown'
+
 export type OrcaTaskStatus = 'working' | 'blocked' | 'waiting' | 'done'
 
 export type WorkspaceMode = 'auto' | 'existing'
@@ -48,6 +51,15 @@ export interface BoardCard {
   startedAt?: number
   /** Agent 實際透過 CLI/Host 啟動完成後的時間戳，未設定前不應誤判為已完成 */
   launchedAt?: number
+  /** task.dispatched contract fields */
+  taskId?: string | null
+  creatorId?: string | null
+  assigneeId?: string | null
+  creatorKind?: TaskCreatorKind | null
+  creatorLabel?: string | null
+  creatorColor?: string | null
+  taskStatus?: DispatchedTaskStatus | null
+  dispatchedUpdatedAt?: string | null
 }
 
 export interface BoardState {
@@ -172,6 +184,80 @@ export function syncCardWithOrca(card: BoardCard, snapshot: OrcaTaskSnapshot): b
     changed = true
   }
   return changed
+}
+
+export interface TaskDispatchedSnapshot {
+  taskId: string
+  title: string
+  creatorId: string
+  assigneeId: string
+  creatorKind: TaskCreatorKind
+  creatorLabel?: string
+  creatorColor?: string
+  agent?: string
+  status: DispatchedTaskStatus
+  dependsOn?: string[]
+  updatedAt: string
+}
+
+/** Create or replace one board card for a taskId. It never matches or merges by title. */
+export function upsertTaskDispatchedCard(state: BoardState, snapshot: TaskDispatchedSnapshot, now = Date.now()): boolean {
+  const index = state.cards.findIndex((card) => card.taskId === snapshot.taskId || card.id === snapshot.taskId)
+  const column: BoardColumn =
+    snapshot.status === 'working' ? 'working'
+      : snapshot.status === 'review' ? 'review'
+        : snapshot.status === 'done' ? 'done'
+          : 'backlog'
+  const reviewStatus: ReviewStatus = snapshot.status === 'blocked' ? 'blocked' : snapshot.status === 'review' ? 'waiting' : snapshot.status === 'done' ? 'done' : null
+  if (index >= 0) {
+    const card = state.cards[index]
+    const next = {
+      ...card,
+      id: snapshot.taskId,
+      taskId: snapshot.taskId,
+      title: snapshot.title,
+      creatorId: snapshot.creatorId,
+      assigneeId: snapshot.assigneeId,
+      creatorKind: snapshot.creatorKind,
+      creatorLabel: snapshot.creatorLabel ?? null,
+      creatorColor: snapshot.creatorColor ?? null,
+      agent: snapshot.agent?.trim() || card.agent,
+      dependsOn: snapshot.dependsOn ?? card.dependsOn,
+      taskStatus: snapshot.status,
+      dispatchedUpdatedAt: snapshot.updatedAt,
+      column,
+      reviewStatus,
+      updatedAt: now
+    }
+    state.cards[index] = next
+  } else {
+    state.cards.push({
+      id: snapshot.taskId,
+      taskId: snapshot.taskId,
+      title: snapshot.title,
+      prompt: snapshot.title,
+      agent: snapshot.agent?.trim() || '',
+      model: '',
+      effort: '',
+      parallel: true,
+      dependsOn: snapshot.dependsOn ?? [],
+      targetFiles: [],
+      column,
+      pickupState: 'idle',
+      reviewStatus,
+      creatorId: snapshot.creatorId,
+      assigneeId: snapshot.assigneeId,
+      creatorKind: snapshot.creatorKind,
+      creatorLabel: snapshot.creatorLabel ?? null,
+      creatorColor: snapshot.creatorColor ?? null,
+      taskStatus: snapshot.status,
+      dispatchedUpdatedAt: snapshot.updatedAt,
+      createdAt: now,
+      updatedAt: now
+    })
+  }
+  state.updatedAt = now
+  return true
 }
 
 export function emptyBoard(): BoardState {
@@ -301,7 +387,9 @@ export function parseBatchJson(raw: string, existing: readonly BoardCard[]): { c
       id,
       title,
       prompt,
-      agent: normalizeAgent(o.agent),
+      agent: typeof o.taskId === 'string' && (!o.agent || typeof o.agent !== 'string' || !o.agent.trim())
+        ? ''
+        : normalizeAgent(o.agent),
       model: typeof o.model === 'string' ? o.model.trim() : '',
       effort: typeof o.effort === 'string' ? o.effort.trim().toLowerCase() : '',
       parallel: o.parallel !== false,
@@ -515,7 +603,15 @@ export function sanitizeBoardState(raw: unknown): BoardState {
       createdAt: typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : Date.now(),
       updatedAt: typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : Date.now(),
       startedAt: typeof o.startedAt === 'number' && Number.isFinite(o.startedAt) ? o.startedAt : undefined,
-      launchedAt: typeof o.launchedAt === 'number' && Number.isFinite(o.launchedAt) ? o.launchedAt : undefined
+      launchedAt: typeof o.launchedAt === 'number' && Number.isFinite(o.launchedAt) ? o.launchedAt : undefined,
+      taskId: typeof o.taskId === 'string' && o.taskId.trim() ? o.taskId.trim() : null,
+      creatorId: typeof o.creatorId === 'string' && o.creatorId.trim() ? o.creatorId.trim() : null,
+      assigneeId: typeof o.assigneeId === 'string' && o.assigneeId.trim() ? o.assigneeId.trim() : null,
+      creatorKind: o.creatorKind === 'bot' || o.creatorKind === 'user' || o.creatorKind === 'system' || o.creatorKind === 'unknown' ? o.creatorKind : null,
+      creatorLabel: typeof o.creatorLabel === 'string' && o.creatorLabel.trim() ? o.creatorLabel.trim() : null,
+      creatorColor: typeof o.creatorColor === 'string' && o.creatorColor.trim() ? o.creatorColor.trim() : null,
+      taskStatus: o.taskStatus === 'queued' || o.taskStatus === 'working' || o.taskStatus === 'review' || o.taskStatus === 'done' || o.taskStatus === 'blocked' ? o.taskStatus : null,
+      dispatchedUpdatedAt: typeof o.dispatchedUpdatedAt === 'string' && o.dispatchedUpdatedAt.trim() ? o.dispatchedUpdatedAt.trim() : null
     })
   }
 

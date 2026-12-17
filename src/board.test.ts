@@ -1,9 +1,54 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState, syncCardWithOrca } from './board.ts'
+import { buildFinalPrompt, getBlockingDeps, getTargetFileConflicts, parseBatchJson, renderMarkdown, sanitizeBoardState, syncCardWithOrca, upsertTaskDispatchedCard } from './board.ts'
 import { agentSessionsFrom, buildWorktreeSelectors, installedAgentsFrom, modelsFrom, projectsFrom } from './worker.ts'
 
 describe('任務白板核心邏輯', () => {
+  it('task.dispatched 以 taskId 建立或更新單一卡，不依標題做重複合併', () => {
+    const state = { version: 1 as const, cards: [] as any[], updatedAt: 1 }
+    upsertTaskDispatchedCard(state, {
+      taskId: 'task-7',
+      title: '首次標題',
+      creatorId: 'runtime-user',
+      assigneeId: 'runtime-agent',
+      creatorKind: 'user',
+      status: 'queued',
+      updatedAt: '2026-12-17T07:00:00Z',
+      dependsOn: ['task-1']
+    }, 10)
+    upsertTaskDispatchedCard(state, {
+      taskId: 'task-7',
+      title: '完全不同的新標題',
+      creatorId: 'runtime-user',
+      assigneeId: 'runtime-agent',
+      creatorKind: 'unknown',
+      status: 'working',
+      updatedAt: '2026-12-17T07:01:00Z'
+    }, 20)
+    assert.equal(state.cards.length, 1)
+    assert.equal(state.cards[0].id, 'task-7')
+    assert.equal(state.cards[0].title, '完全不同的新標題')
+    assert.equal(state.cards[0].taskStatus, 'working')
+    assert.equal(state.cards[0].creatorKind, 'unknown')
+  })
+
+  it('缺少 agent、label、color 時不產生預設或虛構身份資訊', () => {
+    const state = { version: 1 as const, cards: [] as any[], updatedAt: 1 }
+    upsertTaskDispatchedCard(state, {
+      taskId: 'task-8',
+      title: '無額外標籤',
+      creatorId: 'creator-1',
+      assigneeId: 'assignee-1',
+      creatorKind: 'unknown',
+      status: 'blocked',
+      updatedAt: '2026-12-17T07:02:00Z'
+    }, 30)
+    const card = state.cards[0]
+    assert.equal(card.agent, '')
+    assert.equal(card.creatorLabel, null)
+    assert.equal(card.creatorColor, null)
+    assert.equal(card.reviewStatus, 'blocked')
+  })
   it('批次匯入 JSON：自動剝除 ```json 圍欄並預設放入 backlog', () => {
     const raw = '```json\n[\n  {"id":"T-01","title":"建立驗證","agent":"Claude","depends_on":[],"target_files":["src/auth.ts"],"description":"補齊 JWT"}\n]\n```'
     const res = parseBatchJson(raw, [])

@@ -46,6 +46,9 @@
     "events": [
       {
         "on": "agent.status.changed"
+      },
+      {
+        "on": "task.dispatched"
       }
     ],
     "hooks": [

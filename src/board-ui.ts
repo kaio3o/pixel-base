@@ -432,10 +432,13 @@ export class BoardOverlay {
     const idTag = document.createElement('span')
     idTag.className = 'b-id'
     idTag.textContent = card.id
-    const ag = document.createElement('span')
-    ag.className = 'b-agent'
-    ag.textContent = agentLabel(card.agent)
-    top.append(idTag, ag)
+    top.append(idTag)
+    if (card.agent) {
+      const ag = document.createElement('span')
+      ag.className = 'b-agent'
+      ag.textContent = agentLabel(card.agent)
+      top.append(ag)
+    }
     if (card.model) {
       const md = document.createElement('span')
       md.className = 'b-pill'
@@ -460,6 +463,29 @@ export class BoardOverlay {
     // 狀態徽章列
     const flags = document.createElement('div')
     flags.className = 'b-flags'
+
+    if (card.taskStatus) {
+      const status = document.createElement('span')
+      status.className = 'b-flag'
+      status.textContent = `Status: ${card.taskStatus}`
+      flags.append(status)
+    }
+
+    if (card.creatorId) {
+      const creator = document.createElement('span')
+      creator.className = 'b-flag'
+      const label = card.creatorLabel ? `${card.creatorLabel} · ` : ''
+      creator.textContent = `Creator: ${label}${card.creatorId}`
+      if (card.creatorColor) creator.style.setProperty('--dispatch-color', card.creatorColor)
+      flags.append(creator)
+    }
+
+    if (card.assigneeId) {
+      const assignee = document.createElement('span')
+      assignee.className = 'b-flag'
+      assignee.textContent = `Assignee: ${card.assigneeId}`
+      flags.append(assignee)
+    }
 
     if (blocking.length > 0) {
       const lock = document.createElement('span')

@@ -9,7 +9,7 @@ import { drawBox, drawPixelText, drawPlate, fillWallX, fillWallY, palette, proje
 import { CURATED_ZONE_THEMES, ZONE_THEME_MAP } from './layout'
 import type { Character, Sim } from './sim'
 import { WHITEBOARD_RECT } from './scene'
-import type { DynamicBoxPart, Office, Prop } from './scene'
+import type { DynamicBoxPart, Office, Prop, SceneLight } from './scene'
 import { weatherService } from './weather'
 import type { WeatherState } from './weather'
 
@@ -52,6 +52,13 @@ const WALL_COLS: BoardColumn[] = ['backlog', 'ready', 'working', 'review']
 const WALL_COL_MARKERS = ['#3b82f6', '#e85d4a', '#16a34a', '#8b5cf6']
 const MAX_PER_COL = 6 // 每欄 2x3 張小方塊便利貼
 const MAX_WALL_NOTES = WALL_COLS.length * MAX_PER_COL
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex
+  const n = parseInt(clean, 16)
+  if (!Number.isFinite(n)) return [110, 215, 255]
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
 
 function pointInConvexQuad(px: number, py: number, quad: Array<{ x: number; y: number }>): boolean {
   let sign = 0
@@ -258,8 +265,8 @@ export class World {
       skyLow = flash > 0 ? '#7b93c9' : '#202738'
       skyHigh = flash > 0 ? '#9ab0e0' : '#2c354c'
     } else if (state.timeOfDay === 'night') {
-      skyLow = state.condition === 'rain' ? '#182238' : '#141c33'
-      skyHigh = state.condition === 'rain' ? '#121a2d' : '#0d1326'
+      skyLow = state.condition === 'rain' ? '#121a2e' : '#0f1830'
+      skyHigh = state.condition === 'rain' ? '#0b1120' : '#080e1f'
     } else if (state.timeOfDay === 'dusk') {
       skyLow = isRain ? '#473e52' : '#735368'
       skyHigh = isRain ? '#2c293c' : '#3a3456'
@@ -340,21 +347,22 @@ export class World {
         ctx.fillRect(bx0 + cloudOffset + 2, by0 + 3, 5, 1)
       } else if (state.timeOfDay === 'night' && !isRain) {
         // 夜晚星點與彎月（全數使用整數 fillRect）
-        const starCount = state.condition === 'clear' ? 5 : 2
+        const starCount = state.condition === 'clear' ? 7 : 3
         for (let s = 0; s < starCount; s++) {
           const sx = bx0 + ((winIdx * 17 + s * 13 + 5) % bw)
           const sy = by0 + ((winIdx * 11 + s * 7 + 2) % Math.max(4, Math.floor(bh * 0.65)))
           const twinkle = Math.floor(nowSec * 2 + s + winIdx) % 3 !== 0
-          ctx.fillStyle = twinkle ? '#f8f0c8' : '#7a8ab8'
+          ctx.fillStyle = twinkle ? '#fff9d6' : '#9eb2e6'
           ctx.fillRect(sx, sy, 1, 1)
         }
         if (winIdx === 1 && state.condition === 'clear') {
-          const mx = bx0 + Math.floor(bw * 0.65)
-          const my = by0 + 4
-          ctx.fillStyle = '#ffe999'
-          ctx.fillRect(mx, my, 3, 3)
+          const mp = proj(g0 + (g1 - g0) * 0.62, WIN_Z1 - 4)
+          const mx = Math.round(mp.x) - 2
+          const my = Math.round(mp.y) - 2
+          ctx.fillStyle = '#fff0a6'
+          ctx.fillRect(mx, my, 4, 4)
           ctx.fillStyle = skyHigh
-          ctx.fillRect(mx + 1, my, 2, 2)
+          ctx.fillRect(mx + 2, my, 2, 3)
         }
       }
 
@@ -376,8 +384,13 @@ export class World {
         fillPane(s0, s1, WIN_Z0, WIN_Z0 + hOff, skylineColor)
         if ((state.timeOfDay === 'night' || state.timeOfDay === 'dusk') && (winIdx + s) % 2 === 0) {
           const lp = proj((s0 + s1) / 2, WIN_Z0 + hOff * 0.55)
-          ctx.fillStyle = state.timeOfDay === 'dusk' ? '#e8b878' : '#7b95c9'
+          ctx.fillStyle = state.timeOfDay === 'dusk' ? '#f0b870' : '#ffe08a'
           ctx.fillRect(Math.round(lp.x), Math.round(lp.y), 1, 1)
+          if (state.timeOfDay === 'night' && hOff >= 3) {
+            const lp2 = proj((s0 + s1) / 2 + 0.08, WIN_Z0 + hOff * 0.25)
+            ctx.fillStyle = '#ffcf6e'
+            ctx.fillRect(Math.round(lp2.x), Math.round(lp2.y), 1, 1)
+          }
         }
       }
 
@@ -440,51 +453,143 @@ export class World {
         gz += Math.round(Math.sin(nowSec * 2.5))
       }
       let drawColor = p.color
-      let glowAlpha = 0
       if (p.anim === 'blink') {
         const on = Math.floor(nowSec * 1.6) % 2 === 0
         drawColor = on ? p.color : shade(p.color, 0.4)
-        if (on && p.emissive && darkAmbient) glowAlpha = 0.22
       } else if (p.anim === 'pulse') {
         const wave = 0.5 + 0.5 * Math.sin(nowSec * 2.8)
         drawColor = shade(p.color, 0.78 + wave * 0.35)
-        if (p.emissive && darkAmbient) glowAlpha = 0.1 + wave * 0.14
       } else if (p.emissive && darkAmbient) {
         drawColor = shade(p.color, 1.18)
-        glowAlpha = state.timeOfDay === 'night' ? 0.18 : 0.12
       }
 
+      // 發光光暈統一交由環境濾鏡後的 drawNightLights() 繪製，避免被夜幕壓暗
       drawBox(ctx, p.gx, p.gy, gz, p.w, p.d, p.h, palette(drawColor))
-      if (glowAlpha > 0) {
-        const center = project(p.gx + p.w / 2, p.gy + p.d / 2, gz + p.h * 0.4)
-        ctx.fillStyle = `rgba(110, 215, 255, ${glowAlpha.toFixed(2)})`
-        ctx.fillRect(Math.round(center.x - 6), Math.round(center.y - 4), 12, 8)
-      }
     }
     ctx.restore()
   }
 
-  /** 依目前時間與天氣疊加低調環境濾鏡（不使用窗戶光束，維持室內細節與微光清晰度）。 */
+  /** 依目前時間與天氣僅對辦公室非透明像素疊加環境濾鏡，避免建築外出現矩形暗塊。 */
   private drawAmbientFilter(state: WeatherState, nowSec: number): void {
     const { ctx, office } = this
     const flash = this.lightningLevel(state, nowSec)
     let tint: string | null = null
 
     if (state.condition === 'thunderstorm') {
-      tint = flash > 0 ? 'rgba(185, 210, 255, 0.14)' : 'rgba(16, 22, 42, 0.32)'
+      tint = flash > 0 ? 'rgba(185, 210, 255, 0.18)' : 'rgba(8, 13, 34, 0.62)'
     } else if (state.timeOfDay === 'night') {
-      tint = state.condition === 'rain' ? 'rgba(14, 22, 48, 0.30)' : 'rgba(12, 18, 44, 0.26)'
+      tint = state.condition === 'rain' ? 'rgba(8, 15, 40, 0.58)' : 'rgba(8, 14, 38, 0.54)'
     } else if (state.timeOfDay === 'dusk') {
-      tint = 'rgba(48, 28, 52, 0.15)'
+      tint = 'rgba(60, 26, 52, 0.24)'
     } else if (state.condition === 'rain') {
-      tint = 'rgba(36, 56, 92, 0.16)'
+      tint = 'rgba(28, 46, 82, 0.22)'
     } else if (state.condition === 'cloudy') {
-      tint = 'rgba(95, 112, 138, 0.08)'
+      tint = 'rgba(70, 88, 118, 0.10)'
     }
 
     if (!tint) return
+    ctx.save()
+    ctx.globalCompositeOperation = 'source-atop'
     ctx.fillStyle = tint
     ctx.fillRect(0, 0, office.width, office.height)
+    ctx.restore()
+  }
+
+  /** 在環境濾鏡之後疊加螢幕、機櫃燈、立燈與動態發光部件的光暈，營造夜晚室內氛圍。 */
+  private drawNightLights(state: WeatherState, nowSec: number): void {
+    const isNight = state.timeOfDay === 'night' || state.condition === 'thunderstorm'
+    const isDusk = state.timeOfDay === 'dusk'
+    if (!isNight && !isDusk) return
+
+    const strength = isNight ? 1 : 0.42
+    const { ctx, office } = this
+
+    const renderGlow = (light: SceneLight): void => {
+      let mod = 1
+      const seed = light.seed ?? 0
+      if (light.kind === 'blink') {
+        mod = Math.floor(nowSec * 1.8 + seed) % 3 === 0 ? 0.35 : 1
+      } else if (light.kind === 'pulse') {
+        mod = 0.65 + 0.35 * Math.sin(nowSec * 2.6 + seed)
+      }
+      const alpha = light.intensity * strength * mod
+      if (alpha <= 0.01) return
+
+      const p = project(light.gx, light.gy, light.gz)
+      const cx = Math.round(p.x - office.minX)
+      const cy = Math.round(p.y - office.minY)
+      const [r, g, b] = hexToRgb(light.color)
+      const rad = light.radius
+
+      ctx.globalCompositeOperation = 'lighter'
+      const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, rad)
+      grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.85).toFixed(3)})`)
+      grad.addColorStop(0.45, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.32).toFixed(3)})`)
+      grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`)
+      ctx.fillStyle = grad
+      ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2)
+
+      if (light.core) {
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.6, alpha * 1.1).toFixed(3)})`
+        ctx.fillRect(
+          Math.round(cx - light.core.w / 2),
+          Math.round(cy - light.core.h / 2),
+          light.core.w,
+          light.core.h
+        )
+      }
+    }
+
+    ctx.save()
+    for (const light of office.lights) renderGlow(light)
+    for (const prop of office.props) {
+      if (!prop.dynamicParts?.length) continue
+      for (const p of prop.dynamicParts) {
+        if (!p.emissive) continue
+        const isLamp = p.w >= 0.3 && p.d >= 0.3
+        renderGlow({
+          gx: p.gx + p.w / 2,
+          gy: p.gy + p.d / 2,
+          gz: p.gz + p.h * 0.45,
+          color: p.color,
+          radius: isLamp ? 40 : 24,
+          intensity: isLamp ? 0.52 : 0.4,
+          kind: p.anim === 'blink' || p.anim === 'pulse' ? p.anim : 'steady',
+          seed: Math.round((p.gx + p.gy) * 11 + p.gz)
+        })
+      }
+    }
+
+    // 夜晚微弱窗外月光與高樓燈火補亮，避免被暗幕壓暗
+    if (isNight && state.condition !== 'thunderstorm') {
+      ctx.globalCompositeOperation = 'lighter'
+      const windows = this.activeWindows()
+      windows.forEach((win, winIdx) => {
+        const mid = (win.a + win.b) / 2
+        const center = win.axis === 'y' ? project(mid, 0, 25) : project(0, mid, 25)
+        const cx = Math.round(center.x - office.minX)
+        const cy = Math.round(center.y - office.minY)
+        const rad = 26
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, rad)
+        grad.addColorStop(0, 'rgba(92, 136, 214, 0.16)')
+        grad.addColorStop(1, 'rgba(92, 136, 214, 0)')
+        ctx.fillStyle = grad
+        ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2)
+
+        if (winIdx === 1 && state.condition === 'clear') {
+          const g0 = win.a + 0.12
+          const g1 = win.b - 0.12
+          const mg = g0 + (g1 - g0) * 0.62
+          const mp = win.axis === 'y' ? project(mg, 0, WIN_Z1 - 4) : project(0, mg, WIN_Z1 - 4)
+          const mx = Math.round(mp.x - office.minX) - 2
+          const my = Math.round(mp.y - office.minY) - 2
+          ctx.fillStyle = 'rgba(255, 240, 166, 0.5)'
+          ctx.fillRect(mx, my, 2, 4)
+          ctx.fillRect(mx + 2, my + 3, 2, 1)
+        }
+      })
+    }
+    ctx.restore()
   }
 
   compose(): void {
@@ -526,6 +631,7 @@ export class World {
     }
 
     this.drawAmbientFilter(weather, nowSec)
+    this.drawNightLights(weather, nowSec)
 
     // Overlays: zone plates, bubbles, name tags and confetti stay readable on top.
     for (const z of office.zones) {

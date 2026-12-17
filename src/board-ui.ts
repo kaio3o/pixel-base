@@ -98,6 +98,7 @@ export class BoardOverlay {
   private readonly viewBoardBtn = byId<HTMLButtonElement>('boardViewBoard')
   private readonly viewDagBtn = byId<HTMLButtonElement>('boardViewDag')
   private dagMode = false
+  private cancelFlip: (() => void) | null = null
   private readonly summaryEl = byId<HTMLSpanElement>('boardSummary')
   private readonly noticeEl = byId<HTMLDivElement>('boardNotice')
   private readonly closeBtn = byId<HTMLButtonElement>('boardClose')
@@ -291,6 +292,7 @@ export class BoardOverlay {
 
   close(): void {
     if (this.root.hidden) return
+    this.cancelFlip?.()
     this.closeContextMenu()
     this.closeEdit()
     this.closeImport()
@@ -327,43 +329,101 @@ export class BoardOverlay {
     }, 4500)
   }
 
-  /** 切換視圖前先複製舊畫面，作為翻頁動畫的「上一張紙」。 */
+  /** 切換視圖前先複製舊畫面，保留 grid 排版與捲動位置，作為翻轉動畫的正面。 */
   private snapshotForFlip(): HTMLElement | null {
+    this.cancelFlip?.()
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null
     const host = this.colsEl.offsetParent as HTMLElement | null
     if (!host) return null
     const snap = this.colsEl.cloneNode(true) as HTMLElement
     snap.removeAttribute('id')
+    snap.classList.add('wb-flip-snap')
+    snap.setAttribute('aria-hidden', 'true')
     Object.assign(snap.style, {
-      position: 'absolute',
       left: `${this.colsEl.offsetLeft}px`,
       top: `${this.colsEl.offsetTop}px`,
       width: `${this.colsEl.offsetWidth}px`,
-      height: `${this.colsEl.offsetHeight}px`,
-      background: '#f8fafc',
-      zIndex: '6',
-      pointerEvents: 'none',
-      transformOrigin: 'top center',
-      backfaceVisibility: 'hidden',
-      boxShadow: '0 14px 22px rgba(15,23,42,.28)'
+      height: `${this.colsEl.offsetHeight}px`
     })
     host.append(snap)
+    // cloneNode 不會複製捲動偏移，需於掛載後同步
+    snap.scrollLeft = this.colsEl.scrollLeft
+    snap.scrollTop = this.colsEl.scrollTop
+    const srcLists = this.colsEl.querySelectorAll<HTMLElement>('.b-col-list, .b-dag')
+    const dstLists = snap.querySelectorAll<HTMLElement>('.b-col-list, .b-dag')
+    for (let i = 0; i < srcLists.length && i < dstLists.length; i++) {
+      dstLists[i].scrollLeft = srcLists[i].scrollLeft
+      dstLists[i].scrollTop = srcLists[i].scrollTop
+    }
     return snap
   }
 
-  /** 白板翻頁：舊畫面以上緣為軸，由上往下翻出，露出新畫面。 */
+  /** 雙面白板翻轉：以正中間水平軸為支點，從上往下旋轉 180°（舊面 0°→-90°，新面 90°→0°）。 */
   private playFlip(snap: HTMLElement): void {
-    const anim = snap.animate(
+    const cols = this.colsEl
+    const halfOutMs = 240
+    const halfInMs = 260
+    let finished = false
+    let inAnim: Animation | null = null
+
+    cols.classList.add('is-flipping')
+    cols.style.visibility = 'hidden'
+    cols.style.pointerEvents = 'none'
+
+    const cleanup = (): void => {
+      if (finished) return
+      finished = true
+      if (this.cancelFlip === abort) this.cancelFlip = null
+      snap.remove()
+      cols.classList.remove('is-flipping')
+      cols.style.visibility = ''
+      cols.style.pointerEvents = ''
+    }
+
+    const abort = (): void => {
+      outAnim.cancel()
+      inAnim?.cancel()
+      cleanup()
+    }
+    this.cancelFlip = abort
+
+    const outAnim = snap.animate(
       [
-        { transform: 'perspective(1500px) rotateX(0deg)', opacity: 1 },
-        { transform: 'perspective(1500px) rotateX(55deg)', opacity: 1, offset: 0.6 },
-        { transform: 'perspective(1500px) rotateX(90deg)', opacity: 0.6 }
+        {
+          transform: 'perspective(1600px) rotateX(0deg) scale(1)',
+          filter: 'brightness(1)',
+          boxShadow: '0 2px 6px rgba(15,23,42,.06)'
+        },
+        {
+          transform: 'perspective(1600px) rotateX(-90deg) scale(0.95)',
+          filter: 'brightness(0.76)',
+          boxShadow: '0 24px 40px rgba(15,23,42,.34)'
+        }
       ],
-      { duration: 700, easing: 'cubic-bezier(.45,.05,.75,.45)', fill: 'forwards' }
+      { duration: halfOutMs, easing: 'cubic-bezier(0.45, 0, 0.85, 0.5)', fill: 'forwards' }
     )
-    const done = (): void => snap.remove()
-    anim.onfinish = done
-    anim.oncancel = done
+
+    outAnim.oncancel = cleanup
+    outAnim.onfinish = () => {
+      if (finished) return
+      snap.remove()
+      cols.style.visibility = ''
+      inAnim = cols.animate(
+        [
+          {
+            transform: 'perspective(1600px) rotateX(90deg) scale(0.95)',
+            filter: 'brightness(0.8)'
+          },
+          {
+            transform: 'perspective(1600px) rotateX(0deg) scale(1)',
+            filter: 'brightness(1)'
+          }
+        ],
+        { duration: halfInMs, easing: 'cubic-bezier(0.15, 0.5, 0.2, 1)' }
+      )
+      inAnim.onfinish = cleanup
+      inAnim.oncancel = cleanup
+    }
   }
 
   render(): void {

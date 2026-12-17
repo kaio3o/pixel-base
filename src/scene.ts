@@ -64,6 +64,22 @@ export interface Prop {
   dynamicParts?: DynamicBoxPart[]
 }
 
+export interface SceneLight {
+  gx: number
+  gy: number
+  gz: number
+  color: string
+  /** 光暈半徑（辦公室 bitmap 像素）。 */
+  radius: number
+  /** 夜晚光暈強度（0..1）。 */
+  intensity: number
+  /** 閃爍樣式。 */
+  kind?: 'steady' | 'blink' | 'pulse'
+  seed?: number
+  /** 螢幕類光源的發光面尺寸（以格子投影中心補亮像素核心）。 */
+  core?: { w: number; h: number }
+}
+
 export interface Office {
   width: number
   height: number
@@ -77,6 +93,8 @@ export interface Office {
   base: HTMLCanvasElement
   props: Prop[]
   solids: Footprint[]
+  /** 夜晚與黃昏時於環境濾鏡後疊加的室內發光點（螢幕、機櫃燈、立燈等）。 */
+  lights: SceneLight[]
 }
 
 interface Drawable {
@@ -92,6 +110,7 @@ interface Drawable {
 class Collector {
   drawables: Drawable[] = []
   shadows: Footprint[] = []
+  lights: SceneLight[] = []
 
   add(rect: Footprint, h: number, draw: (ctx: CanvasRenderingContext2D) => void, gz = 0, solid = true): void {
     this.drawables.push({ key: rect.gx + rect.w + rect.gy + rect.d + gz * 0.01, rect, h, solid, draw })
@@ -305,6 +324,85 @@ function heightFor(def: FurnitureDef): number {
   return maxH
 }
 
+function collectFurnitureLights(c: Collector, placed: PlacedFurniture, def: FurnitureDef, rotatedBoxes: readonly BoxPart[]): void {
+  const gx = placed.x
+  const gy = placed.y
+  const rot = placed.rotation
+  const placePoint = (lx: number, ly: number): { x: number; y: number } => {
+    if (rot === 0) return { x: gx + lx, y: gy + ly }
+    const rb = rotateBoxBy({ x: lx, y: ly, z: 0, w: 0, d: 0, h: 0, color: '' }, def.w, def.d, rot)
+    return { x: gx + rb.x, y: gy + rb.y }
+  }
+
+  let hasBoxEmissive = false
+  for (const b of rotatedBoxes) {
+    if (!b.emissive) continue
+    hasBoxEmissive = true
+    const isLamp = b.w >= 0.3 && b.d >= 0.3
+    c.lights.push({
+      gx: gx + b.x + b.w / 2,
+      gy: gy + b.y + b.d / 2,
+      gz: b.z + b.h / 2,
+      color: b.color,
+      radius: isLamp ? 40 : 22,
+      intensity: isLamp ? 0.52 : 0.38,
+      kind: b.anim === 'blink' || b.anim === 'pulse' ? b.anim : 'steady',
+      seed: Math.round((gx + gy) * 13 + b.z)
+    })
+  }
+  if (hasBoxEmissive || def.isCustom) return
+
+  if (def.id === 'desk' || def.id === 'desk-console') {
+    const p = placePoint(0.65, 0.52)
+    c.lights.push({
+      gx: p.x,
+      gy: p.y,
+      gz: 13.5,
+      color: '#5ad8ff',
+      radius: 30,
+      intensity: 0.42,
+      core: { w: 12, h: 6 }
+    })
+  } else if (def.id === 'meeting-table') {
+    for (const lx of [1.15, 2.65, 4.15]) {
+      const p = placePoint(lx, 0.58)
+      c.lights.push({
+        gx: p.x,
+        gy: p.y,
+        gz: 10.2,
+        color: '#5ad8ff',
+        radius: 20,
+        intensity: 0.3,
+        core: { w: 8, h: 3 }
+      })
+    }
+  } else if (def.id === 'rack') {
+    const p = placePoint(0.92, 0.38)
+    c.lights.push({
+      gx: p.x,
+      gy: p.y,
+      gz: 19,
+      color: '#6df08a',
+      radius: 20,
+      intensity: 0.32,
+      kind: 'blink',
+      seed: Math.round(gy * 17 + gx * 7),
+      core: { w: 2, h: 12 }
+    })
+  } else if (def.id === 'counter') {
+    const p = placePoint(0.55, 0.72)
+    c.lights.push({
+      gx: p.x,
+      gy: p.y,
+      gz: 16,
+      color: '#ffb870',
+      radius: 28,
+      intensity: 0.38,
+      core: { w: 7, h: 3 }
+    })
+  }
+}
+
 function addFurniture(c: Collector, placed: PlacedFurniture, def: FurnitureDef): void {
   const rot = placed.rotation
   const size = rotatedFootprint(def.w, def.d, rot)
@@ -312,6 +410,7 @@ function addFurniture(c: Collector, placed: PlacedFurniture, def: FurnitureDef):
   if (solid) c.shadows.push(shadowFor(placed, def, rot, size))
 
   const rotatedBoxes = rot === 0 ? def.boxes : sortBoxesIso(def.boxes.map((b) => rotateBoxBy(b, def.w, def.d, rot)))
+  collectFurnitureLights(c, placed, def, rotatedBoxes)
   const detail = !def.isCustom && rot === 0 ? BUILTIN_DETAILS[def.id] : undefined
   const gx = placed.x
   const gy = placed.y
@@ -615,7 +714,8 @@ export function buildOffice(layout?: OfficeLayout, catalog: FurnitureCatalog = B
     minY,
     base,
     props,
-    solids: c.drawables.filter((d) => d.solid).map((d) => d.rect)
+    solids: c.drawables.filter((d) => d.solid).map((d) => d.rect),
+    lights: c.lights
   }
 }
 
@@ -633,5 +733,6 @@ export function rebuildOffice(target: Office, layout: OfficeLayout, catalog: Fur
   target.base = next.base
   target.props = next.props
   target.solids = next.solids
+  target.lights = next.lights
   return target
 }

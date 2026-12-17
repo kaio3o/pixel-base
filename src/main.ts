@@ -44,7 +44,8 @@ import { buildOffice, rebuildOffice, WHITEBOARD_RECT } from './scene'
 import type { DynamicBoxPart, Footprint, Prop } from './scene'
 import { Sim, WHITEBOARD_SPOT } from './sim'
 import { Viewport } from './viewport'
-import { backdropColorFor, weatherService } from './weather'
+import { backdropColorFor, QUICK_WEATHER_LOCATIONS, weatherService } from './weather'
+import type { WeatherSearchResult } from './weather'
 import { World, DEFAULT_OFFICE_WINDOWS } from './world'
 import type { OfficeWindow, WallPosterItem, WallWhiteboardRect } from './world'
 
@@ -871,7 +872,17 @@ function loadLayoutFromStorage(): void {
 
 // --- 編輯模式狀態、UI 與碰撞預覽 -----------------------------------------------------------
 
-const weatherBadgeEl = el<HTMLSpanElement>('weatherBadge')
+const weatherBadgeEl = el<HTMLButtonElement>('weatherBadge')
+const weatherPopEl = el<HTMLDivElement>('weatherPop')
+const weatherPopStatusEl = el<HTMLDivElement>('weatherPopStatus')
+const weatherPopErrEl = el<HTMLDivElement>('weatherPopErr')
+const weatherRefreshBtn = el<HTMLButtonElement>('weatherRefreshBtn')
+const weatherSearchForm = el<HTMLFormElement>('weatherSearchForm')
+const weatherQueryInput = el<HTMLInputElement>('weatherQuery')
+const weatherSearchBtn = el<HTMLButtonElement>('weatherSearchBtn')
+const weatherResultsEl = el<HTMLUListElement>('weatherResults')
+const weatherAutoBtn = el<HTMLButtonElement>('weatherAutoBtn')
+const weatherQuickEl = el<HTMLDivElement>('weatherQuick')
 const editPresetSelect = el<HTMLSelectElement>('editPreset')
 const editSizeSelect = el<HTMLSelectElement>('editSize')
 const editShellBtn = el<HTMLButtonElement>('editShell')
@@ -2172,6 +2183,11 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') boardUi.handleEscape()
     return
   }
+  if (!weatherPopEl.hidden && e.key === 'Escape') {
+    setWeatherPopOpen(false)
+    weatherBadgeEl.focus()
+    return
+  }
   const activeTag = (document.activeElement as HTMLElement | null)?.tagName
   if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
 
@@ -2230,7 +2246,155 @@ window.addEventListener('keydown', (e) => {
   requestDraw()
 })
 
-// --- 即時天氣與真實本地時間同步 -------------------------------------------------------------
+// --- 即時天氣與真實本地時間同步（Open-Meteo，優先走 Worker 代理） ---------------------------
+
+weatherService.setFetcher({
+  fetchForecast: (latitude, longitude, timeoutMs) =>
+    callWorker('pixel.weather.fetch', { latitude, longitude }, timeoutMs),
+  searchLocations: (query, timeoutMs) =>
+    callWorker('pixel.weather.search', { query }, timeoutMs)
+})
+
+function setWeatherPopOpen(open: boolean): void {
+  weatherPopEl.hidden = !open
+  weatherBadgeEl.setAttribute('aria-expanded', String(open))
+  if (open) {
+    if (needsChip.open) needsChip.close()
+    renderWeatherPop()
+    weatherQueryInput.focus()
+    weatherQueryInput.select()
+  }
+}
+
+function renderWeatherPop(): void {
+  const st = weatherService.getState()
+  const loc = st.location
+  const coord = `${loc.latitude.toFixed(2)}, ${loc.longitude.toFixed(2)}`
+  const modeTag = loc.mode === 'manual' ? (loc.detail ? loc.detail : '手動') : loc.detail === '定位' ? '自動定位' : '預設'
+  const precipText = st.precipitationMm !== null && st.precipitationMm > 0 ? ` · 降水 ${st.precipitationMm.toFixed(1)} mm` : ''
+  const syncText = st.loading
+    ? '更新中…'
+    : st.lastUpdated
+      ? `更新於 ${new Date(st.lastUpdated).toLocaleTimeString()}${precipText}`
+      : '尚未取得天氣資料'
+
+  weatherPopStatusEl.replaceChildren()
+  const titleNode = document.createTextNode(`${loc.name}（${modeTag}）`)
+  const sub = document.createElement('small')
+  sub.textContent = `${coord} · ${syncText}`
+  weatherPopStatusEl.append(titleNode, sub)
+
+  weatherRefreshBtn.disabled = st.loading
+  if (st.lastError) {
+    weatherPopErrEl.textContent = `同步失敗：${st.lastError}`
+    weatherPopErrEl.hidden = false
+  } else {
+    weatherPopErrEl.hidden = true
+  }
+
+  weatherAutoBtn.classList.toggle('is-on', loc.mode === 'auto')
+  weatherQuickEl.querySelectorAll<HTMLButtonElement>('button[data-city]').forEach((btn) => {
+    btn.classList.toggle('is-on', loc.mode === 'manual' && btn.dataset.city === loc.name)
+  })
+}
+
+function renderWeatherSearchResults(items: WeatherSearchResult[] | null, message?: string): void {
+  weatherResultsEl.replaceChildren()
+  if (message) {
+    const li = document.createElement('li')
+    li.className = 'empty'
+    li.textContent = message
+    weatherResultsEl.append(li)
+    weatherResultsEl.hidden = false
+    return
+  }
+  if (!items || items.length === 0) {
+    weatherResultsEl.hidden = true
+    return
+  }
+  for (const item of items) {
+    const li = document.createElement('li')
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    const detailParts = [item.admin1, item.country].filter((s) => s && s !== item.name)
+    const detail = detailParts.join(', ')
+    btn.append(document.createTextNode(item.name))
+    if (detail) {
+      const sm = document.createElement('small')
+      sm.textContent = detail
+      btn.append(sm)
+    }
+    btn.addEventListener('click', () => {
+      weatherService.setLocation({
+        name: item.name,
+        latitude: item.latitude,
+        longitude: item.longitude,
+        detail: detail || undefined
+      })
+      weatherResultsEl.hidden = true
+      weatherQueryInput.value = ''
+    })
+    li.append(btn)
+    weatherResultsEl.append(li)
+  }
+  weatherResultsEl.hidden = false
+}
+
+for (const city of QUICK_WEATHER_LOCATIONS) {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'weather-btn'
+  btn.dataset.city = city.name
+  btn.textContent = city.name
+  btn.addEventListener('click', () => {
+    weatherService.setLocation(city)
+    weatherResultsEl.hidden = true
+  })
+  weatherQuickEl.append(btn)
+}
+
+weatherBadgeEl.addEventListener('click', (e) => {
+  e.stopPropagation()
+  setWeatherPopOpen(weatherPopEl.hidden)
+})
+
+weatherRefreshBtn.addEventListener('click', () => {
+  void weatherService.refresh()
+})
+
+weatherAutoBtn.addEventListener('click', () => {
+  weatherService.useAutoLocation()
+  weatherResultsEl.hidden = true
+})
+
+weatherSearchForm.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const q = weatherQueryInput.value.trim()
+  if (!q) {
+    weatherResultsEl.hidden = true
+    return
+  }
+  weatherSearchBtn.disabled = true
+  renderWeatherSearchResults(null, '搜尋中…')
+  try {
+    const items = await weatherService.searchLocations(q)
+    if (items.length === 0) renderWeatherSearchResults(null, `找不到「${q}」`)
+    else renderWeatherSearchResults(items)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '搜尋失敗'
+    renderWeatherSearchResults(null, `搜尋失敗：${msg}`)
+  } finally {
+    weatherSearchBtn.disabled = false
+  }
+})
+
+window.addEventListener('pointerdown', (e) => {
+  if (weatherPopEl.hidden) return
+  const target = e.target as Node
+  if (!weatherPopEl.contains(target) && !weatherBadgeEl.contains(target)) {
+    setWeatherPopOpen(false)
+  }
+})
 
 function updateWeatherBadge(): void {
   const st = weatherService.getState()
@@ -2261,10 +2425,22 @@ function updateWeatherBadge(): void {
             : st.timeOfDay === 'dusk'
               ? '黃昏'
               : '晴朗'
-  weatherBadgeEl.textContent = `${icon} ${label} · ${hh}:${mm}`
-  weatherBadgeEl.title = st.lastUpdated
-    ? `Open-Meteo 即時天氣（更新於 ${new Date(st.lastUpdated).toLocaleTimeString()}）`
-    : '即時天氣同步中（依本地時間切換晝夜）'
+  const parts = [`${icon} ${label}`]
+  if (st.location.mode === 'manual') parts.push(st.location.name)
+  parts.push(`${hh}:${mm}`)
+  weatherBadgeEl.textContent = st.lastError ? `${parts.join(' · ')} !` : parts.join(' · ')
+  weatherBadgeEl.classList.toggle('is-err', Boolean(st.lastError))
+
+  const locDesc = `${st.location.name}（${st.location.mode === 'manual' ? '手動' : '自動'} ${st.location.latitude.toFixed(2)}, ${st.location.longitude.toFixed(2)}）`
+  const precipDesc = st.precipitationMm !== null && st.precipitationMm > 0 ? `，降水 ${st.precipitationMm.toFixed(1)} mm` : ''
+  if (st.lastError) {
+    weatherBadgeEl.title = `${locDesc}\n同步失敗：${st.lastError}（依本地時間顯示晝夜）\n點擊重試或設定地點`
+  } else if (st.lastUpdated) {
+    weatherBadgeEl.title = `${locDesc}${precipDesc}\nOpen-Meteo 即時天氣（更新於 ${new Date(st.lastUpdated).toLocaleTimeString()}）\n點擊設定地點`
+  } else {
+    weatherBadgeEl.title = `${locDesc}\n即時天氣同步中（依本地時間切換晝夜）\n點擊設定地點`
+  }
+  if (!weatherPopEl.hidden) renderWeatherPop()
 }
 
 updateWeatherBadge()
@@ -3148,6 +3324,7 @@ function updateStatus(): void {
 
 async function startLive(h: HostLike): Promise<void> {
   host = h
+  void weatherService.refresh()
   feed?.stop()
   const f = new AgentFeed(h, DESKS.length)
   feed = f

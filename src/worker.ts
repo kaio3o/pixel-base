@@ -1330,4 +1330,63 @@ export default function activate(orca: WorkerApi): void {
     }
     fail('action_failed', `無法移除 Worktree：${describeCliError(lastErr)}`)
   })
+
+  // Open-Meteo 代理：避免 panel sandbox 擋掉外部連線；僅允許固定 Open-Meteo 端點與白名單參數
+  const fetchOpenMeteo = async (url: string, timeoutMs = 8000): Promise<unknown> => {
+    if (typeof fetch !== 'function') fail('unavailable', '目前 Worker 環境不支援 fetch')
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: controller?.signal
+      })
+      if (!res.ok) fail('action_failed', `Open-Meteo HTTP ${res.status}`)
+      return (await res.json()) as unknown
+    } catch (err) {
+      if ((err as CodedError | null)?.code) throw err
+      const why = err instanceof Error ? (err.name === 'AbortError' ? '連線逾時' : err.message) : '網路請求失敗'
+      fail('action_failed', why)
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  orca.panels.handle('pixel.weather.fetch', async (input) => {
+    const payload = asRecord(input)
+    const lat = typeof payload.latitude === 'number' ? payload.latitude : NaN
+    const lon = typeof payload.longitude === 'number' ? payload.longitude : NaN
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      fail('invalid_params', '無效的經緯度')
+    }
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(String(lat))}` +
+      `&longitude=${encodeURIComponent(String(lon))}` +
+      `&current=weather_code,is_day,precipitation,rain,showers&daily=sunrise,sunset&timezone=auto&forecast_days=1`
+    return fetchOpenMeteo(url, 8000)
+  })
+
+  orca.panels.handle('pixel.weather.search', async (input) => {
+    const query = text(input, 'query').replace(/\u0000/g, '').trim().slice(0, 80)
+    if (!query) fail('invalid_params', '請輸入城市名稱')
+    const url =
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}` +
+      `&count=6&language=zh&format=json`
+    const raw = asRecord(await fetchOpenMeteo(url, 8000))
+    const list = Array.isArray(raw.results) ? raw.results : []
+    const results = list
+      .map((item) => {
+        const r = asRecord(item)
+        const name = typeof r.name === 'string' ? r.name : ''
+        const admin1 = typeof r.admin1 === 'string' ? r.admin1 : ''
+        const country = typeof r.country === 'string' ? r.country : ''
+        const latitude = typeof r.latitude === 'number' ? r.latitude : NaN
+        const longitude = typeof r.longitude === 'number' ? r.longitude : NaN
+        if (!name || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return null
+        return { name, admin1, country, latitude, longitude }
+      })
+      .filter((x): x is { name: string; admin1: string; country: string; latitude: number; longitude: number } => x !== null)
+    return { results }
+  })
 }

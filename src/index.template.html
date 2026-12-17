@@ -981,6 +981,8 @@
         overflow: hidden;
       }
       .b-top {
+        position: relative;
+        z-index: 2;
         display: flex;
         align-items: center;
         gap: 12px;
@@ -1104,6 +1106,8 @@
         background: #fee2e2;
       }
       #boardNotice {
+        position: relative;
+        z-index: 2;
         padding: 7px 16px;
         font-size: 12px;
         font-weight: 600;
@@ -1119,7 +1123,9 @@
         background: #fee2e2;
         color: #991b1b;
       }
-      #boardCols {
+      #boardCols,
+      .wb-flip-snap {
+        box-sizing: border-box;
         flex: 1;
         min-height: 0;
         display: grid;
@@ -1127,6 +1133,23 @@
         padding: 8px 10px 6px;
         overflow-x: auto;
         overflow-y: hidden;
+        transform-origin: center center;
+      }
+      .wb-flip-snap,
+      #boardCols.is-flipping {
+        background:
+          linear-gradient(125deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0) 36%),
+          radial-gradient(#d7dfeb 1px, transparent 1px),
+          #f8fafc;
+        background-size: 100% 100%, 24px 24px, 100% 100%;
+        backface-visibility: hidden;
+        will-change: transform, filter;
+      }
+      .wb-flip-snap {
+        position: absolute;
+        z-index: 1;
+        margin: 0;
+        pointer-events: none;
       }
       /* 白板筆手畫分區欄 */
       .b-col {
@@ -1414,6 +1437,8 @@
       }
       /* 底部鋁製白板筆槽與白板筆/板擦裝飾 */
       .wb-tray {
+        position: relative;
+        z-index: 2;
         flex: none;
         height: 84px;
         display: flex;
@@ -2697,14 +2722,172 @@
       }
       .weather-badge {
         margin-left: 6px;
-        padding: 1px 6px;
+        padding: 2px 7px;
         border-radius: 999px;
         background: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.12);
         color: var(--pb-dim);
+        font: inherit;
         font-size: 11px;
         font-weight: 500;
+        letter-spacing: 0;
         white-space: nowrap;
+        cursor: pointer;
+      }
+      .weather-badge:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: var(--pb-fg);
+      }
+      .weather-badge:focus-visible {
+        outline: 2px solid var(--pb-accent);
+        outline-offset: 1px;
+      }
+      .weather-badge.is-err {
+        border-color: rgba(255, 138, 101, 0.55);
+        color: #ffb899;
+      }
+      .weather-pop {
+        position: absolute;
+        top: 44px;
+        left: 8px;
+        z-index: 32;
+        width: 286px;
+        max-width: calc(100% - 16px);
+        padding: 8px 10px 10px;
+        background: rgba(13, 16, 24, 0.96);
+        border: 1px solid var(--pb-line);
+        border-radius: 8px;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .weather-pop[hidden],
+      .weather-pop-err[hidden],
+      .weather-results[hidden] {
+        display: none;
+      }
+      .weather-pop-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .weather-pop-status {
+        font-size: 11px;
+        color: var(--pb-fg);
+        line-height: 1.35;
+      }
+      .weather-pop-status small {
+        display: block;
+        color: var(--pb-dim);
+        font-size: 10px;
+      }
+      .weather-pop-err {
+        padding: 4px 6px;
+        border-radius: 5px;
+        background: rgba(239, 68, 68, 0.14);
+        border: 1px solid rgba(248, 113, 113, 0.35);
+        color: #fecaca;
+        font-size: 10.5px;
+        line-height: 1.35;
+        word-break: break-word;
+      }
+      .weather-search {
+        display: flex;
+        gap: 5px;
+      }
+      .weather-search input {
+        flex: 1;
+        min-width: 0;
+        padding: 4px 7px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid var(--pb-line);
+        border-radius: 5px;
+        color: var(--pb-fg);
+        font: inherit;
+        font-size: 11px;
+      }
+      .weather-search input:focus {
+        outline: none;
+        border-color: var(--pb-accent);
+      }
+      .weather-btn {
+        padding: 3px 8px;
+        background: rgba(255, 255, 255, 0.07);
+        border: 1px solid var(--pb-line);
+        border-radius: 5px;
+        color: var(--pb-fg);
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .weather-btn:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.15);
+      }
+      .weather-btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .weather-btn.is-on {
+        border-color: var(--pb-accent);
+        background: rgba(240, 179, 90, 0.16);
+        color: #ffe3b3;
+      }
+      .weather-results {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        max-height: 150px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+      }
+      .weather-results button {
+        width: 100%;
+        padding: 4px 7px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid transparent;
+        border-radius: 5px;
+        color: var(--pb-fg);
+        font: inherit;
+        font-size: 11px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .weather-results button:hover {
+        background: rgba(255, 255, 255, 0.12);
+        border-color: var(--pb-line);
+      }
+      .weather-results small {
+        color: var(--pb-dim);
+        margin-left: 5px;
+        font-size: 10px;
+      }
+      .weather-results .empty {
+        padding: 4px 6px;
+        color: var(--pb-dim);
+        font-size: 11px;
+      }
+      .weather-quick-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10px;
+        color: var(--pb-dim);
+      }
+      .weather-quick {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .weather-quick .weather-btn {
+        padding: 2px 6px;
+        font-size: 10.5px;
       }
       .edit-btn.is-primary:hover:not(:disabled) {
         filter: brightness(1.08);
@@ -2827,11 +3010,28 @@
       <div id="notes" role="status" aria-live="polite"></div>
       <div id="title" class="chip">
         <b>PIXEL BASE</b> <small>virtual office</small>
-        <span id="weatherBadge" class="weather-badge" title="即時真實天氣與本地時間"></span>
+        <button id="weatherBadge" class="weather-badge" type="button" aria-expanded="false" aria-controls="weatherPop" title="即時真實天氣與本地時間（點擊設定地點）"></button>
         <button id="needs" class="needs" type="button" hidden aria-expanded="false" aria-controls="needsList"><i aria-hidden="true"></i><span id="needsText"></span></button>
       </div>
       <div id="needsList" class="needs-list" role="dialog" aria-label="Agents that need you" hidden>
         <ul id="needsUl"></ul>
+      </div>
+      <div id="weatherPop" class="weather-pop" role="dialog" aria-label="天氣地點設定" hidden>
+        <div class="weather-pop-head">
+          <div id="weatherPopStatus" class="weather-pop-status"></div>
+          <button id="weatherRefreshBtn" class="weather-btn" type="button" title="立即重新抓取 Open-Meteo 天氣">↻ 更新</button>
+        </div>
+        <div id="weatherPopErr" class="weather-pop-err" hidden></div>
+        <form id="weatherSearchForm" class="weather-search">
+          <input id="weatherQuery" type="search" placeholder="搜尋城市（如 台中、板橋）" autocomplete="off" />
+          <button id="weatherSearchBtn" class="weather-btn" type="submit">搜尋</button>
+        </form>
+        <ul id="weatherResults" class="weather-results" hidden></ul>
+        <div class="weather-quick-bar">
+          <span>快速選擇（Open-Meteo）</span>
+          <button id="weatherAutoBtn" class="weather-btn" type="button">自動定位</button>
+        </div>
+        <div id="weatherQuick" class="weather-quick"></div>
       </div>
       <div id="status" class="chip"><i id="statusDot"></i><span id="statusText">Office</span></div>
       <div id="card" class="chip" hidden>

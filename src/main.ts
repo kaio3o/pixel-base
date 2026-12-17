@@ -30,9 +30,14 @@ import { loadRuns, noteFor } from './notes'
 import type { RunInfo } from './notes'
 import { DEMO_USAGE, demoLimits, loadLimits, loadUsage } from './usage'
 import type { LimitsData, LimitsState, UsageData, UsageState } from './usage'
+import type { BoxPart, FurnitureDef } from './catalog'
+import { drawBox, fillFloorRect, palette, project, unproject } from './gfx'
+import { DEFAULT_LAYOUT, rotateBox, rotateSeatOffset } from './layout'
+import type { OfficeLayout, PlacedFurniture } from './layout'
 import { NavGrid } from './nav'
-import { DESKS, HANGOUTS, roomAt } from './rooms'
+import { DESKS, GRID_H, GRID_W, HANGOUTS, roomAt } from './rooms'
 import { buildOffice } from './scene'
+import type { Footprint, Prop } from './scene'
 import { Sim } from './sim'
 import { Viewport } from './viewport'
 import { World } from './world'
@@ -54,11 +59,948 @@ const ctx = canvas.getContext('2d')
 if (!ctx) throw new Error('2D canvas is not available')
 
 const office = buildOffice()
+const baseProps = [...office.props]
+const baseSolids = [...office.solids]
 const nav = new NavGrid(office.solids)
 const sim = new Sim(nav, DESKS, HANGOUTS)
 const world = new World(office, sim)
 const demo = new DemoDirector(sim)
 const view = new Viewport(office.width, office.height)
+
+// --- 家具目錄與辦公室編輯模式 ---------------------------------------------------------------
+
+const LAYOUT_LOCAL_KEY = 'pixel-base.layout.v1'
+
+const FURNITURE_CATALOG: FurnitureDef[] = [
+  {
+    id: 'work-desk',
+    name: '辦公桌',
+    category: '桌椅',
+    w: 2.0,
+    d: 1.0,
+    boxes: [
+      { x: 0.05, y: 0.05, z: 0, w: 0.2, d: 0.9, h: 7, color: '#8a5f3a' },
+      { x: 1.75, y: 0.05, z: 0, w: 0.2, d: 0.9, h: 7, color: '#8a5f3a' },
+      { x: 0.2, y: 0.05, z: 2.5, w: 1.6, d: 0.1, h: 4.5, color: '#8a5f3a' },
+      { x: 0, y: 0, z: 7, w: 2.0, d: 1.0, h: 2, color: '#d0a36b' },
+      { x: 0.5, y: 0.35, z: 9, w: 0.35, d: 0.3, h: 1, color: '#2b2f3a' },
+      { x: 0.2, y: 0.35, z: 10, w: 0.95, d: 0.14, h: 6.5, color: '#2b2f3a' },
+      { x: 0.26, y: 0.42, z: 10.8, w: 0.83, d: 0.1, h: 5.0, color: '#4fc3e8' },
+      { x: 0.3, y: 0.68, z: 9, w: 0.8, d: 0.22, h: 0.6, color: '#e6e9f0' },
+      { x: 1.6, y: 0.55, z: 9, w: 0.2, d: 0.2, h: 1.5, color: '#e8eef5' }
+    ]
+  },
+  {
+    id: 'office-chair',
+    name: '辦公椅',
+    category: '桌椅',
+    w: 0.8,
+    d: 0.8,
+    seatOffset: { x: 0.4, y: 0.4 },
+    boxes: [
+      { x: 0.3, y: 0.3, z: 0, w: 0.2, d: 0.2, h: 5, color: '#2b2f3a' },
+      { x: 0, y: 0, z: 5, w: 0.8, d: 0.8, h: 1.6, color: '#4f8fe0' },
+      { x: 0, y: 0, z: 6.6, w: 0.8, d: 0.16, h: 8.4, color: '#4f8fe0' }
+    ]
+  },
+  {
+    id: 'round-table',
+    name: '小茶桌',
+    category: '桌椅',
+    w: 1.5,
+    d: 1.5,
+    boxes: [
+      { x: 0.6, y: 0.6, z: 0, w: 0.3, d: 0.3, h: 5.5, color: '#4a4f5c' },
+      { x: 0, y: 0, z: 5.5, w: 1.5, d: 1.5, h: 1.5, color: '#f0e4c8' }
+    ]
+  },
+  {
+    id: 'sofa-double',
+    name: '雙人沙發',
+    category: '桌椅',
+    w: 2.0,
+    d: 1.1,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 2.0, d: 0.32, h: 12.5, color: '#e0735c' },
+      { x: 0.25, y: 0.32, z: 0, w: 1.5, d: 0.78, h: 6, color: '#e8826d' },
+      { x: 0, y: 0.32, z: 0, w: 0.25, d: 0.78, h: 8.5, color: '#e0735c' },
+      { x: 1.75, y: 0.32, z: 0, w: 0.25, d: 0.78, h: 8.5, color: '#e0735c' }
+    ]
+  },
+  {
+    id: 'sofa-single',
+    name: '單人沙發',
+    category: '桌椅',
+    w: 1.1,
+    d: 1.1,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 1.1, d: 0.28, h: 12, color: '#4f8fe0' },
+      { x: 0.2, y: 0.28, z: 0, w: 0.7, d: 0.82, h: 5.8, color: '#64a2f0' },
+      { x: 0, y: 0.28, z: 0, w: 0.2, d: 0.82, h: 8.5, color: '#4f8fe0' },
+      { x: 0.9, y: 0.28, z: 0, w: 0.2, d: 0.82, h: 8.5, color: '#4f8fe0' }
+    ]
+  },
+  {
+    id: 'bar-stool',
+    name: '高腳圓凳',
+    category: '桌椅',
+    w: 0.6,
+    d: 0.6,
+    seatOffset: { x: 0.3, y: 0.3 },
+    boxes: [
+      { x: 0.2, y: 0.2, z: 0, w: 0.2, d: 0.2, h: 4, color: '#4a4f5c' },
+      { x: 0, y: 0, z: 4, w: 0.6, d: 0.6, h: 1.4, color: '#ff7a59' }
+    ]
+  },
+  {
+    id: 'bookshelf',
+    name: '木質書櫃',
+    category: '設備',
+    w: 0.8,
+    d: 1.8,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 0.74, d: 1.8, h: 30, color: '#7a5230' },
+      { x: 0.62, y: 0.14, z: 3, w: 0.18, d: 0.32, h: 7, color: '#d9534f' },
+      { x: 0.62, y: 0.52, z: 3, w: 0.18, d: 0.28, h: 6.5, color: '#f0ad4e' },
+      { x: 0.62, y: 0.88, z: 3, w: 0.18, d: 0.34, h: 7.2, color: '#5cb85c' },
+      { x: 0.62, y: 1.28, z: 3, w: 0.18, d: 0.32, h: 6.2, color: '#5bc0de' },
+      { x: 0.62, y: 0.18, z: 13, w: 0.18, d: 0.35, h: 6.8, color: '#9b6bd3' },
+      { x: 0.62, y: 0.62, z: 13, w: 0.18, d: 0.3, h: 7.5, color: '#e8e2d6' },
+      { x: 0.62, y: 1.05, z: 13, w: 0.18, d: 0.42, h: 6.5, color: '#3d6fb4' }
+    ]
+  },
+  {
+    id: 'filing-cabinet',
+    name: '文件鐵櫃',
+    category: '設備',
+    w: 0.8,
+    d: 0.8,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 0.8, d: 0.8, h: 20, color: '#7c8599' },
+      { x: 0.08, y: 0.72, z: 2, w: 0.64, d: 0.08, h: 7.2, color: '#a2abc0' },
+      { x: 0.08, y: 0.72, z: 10.8, w: 0.64, d: 0.08, h: 7.2, color: '#a2abc0' },
+      { x: 0.28, y: 0.75, z: 5, w: 0.24, d: 0.05, h: 1.2, color: '#2b2f3a' },
+      { x: 0.28, y: 0.75, z: 13.8, w: 0.24, d: 0.05, h: 1.2, color: '#2b2f3a' }
+    ]
+  },
+  {
+    id: 'server-rack',
+    name: '伺服器機櫃',
+    category: '設備',
+    w: 0.9,
+    d: 1.1,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 0.84, d: 1.1, h: 34, color: '#313744' },
+      { x: 0.78, y: 0.12, z: 4, w: 0.12, d: 0.86, h: 4.5, color: '#171a22' },
+      { x: 0.78, y: 0.12, z: 12, w: 0.12, d: 0.86, h: 4.5, color: '#171a22' },
+      { x: 0.78, y: 0.12, z: 20, w: 0.12, d: 0.86, h: 4.5, color: '#171a22' },
+      { x: 0.8, y: 0.2, z: 5.5, w: 0.1, d: 0.14, h: 1.5, color: '#6df08a' },
+      { x: 0.8, y: 0.2, z: 13.5, w: 0.1, d: 0.14, h: 1.5, color: '#ffc857' },
+      { x: 0.8, y: 0.2, z: 21.5, w: 0.1, d: 0.14, h: 1.5, color: '#6df08a' }
+    ]
+  },
+  {
+    id: 'coffee-counter',
+    name: '咖啡吧台',
+    category: '設備',
+    w: 1.5,
+    d: 0.9,
+    boxes: [
+      { x: 0, y: 0, z: 0, w: 1.5, d: 0.9, h: 10, color: '#8a93a8' },
+      { x: 0, y: 0, z: 10, w: 1.5, d: 0.9, h: 1.2, color: '#e8ebf2' },
+      { x: 0.18, y: 0.15, z: 11.2, w: 0.6, d: 0.55, h: 7.5, color: '#3a3f4c' },
+      { x: 0.25, y: 0.65, z: 14, w: 0.45, d: 0.08, h: 3.2, color: '#ff7a59' },
+      { x: 1.0, y: 0.3, z: 11.2, w: 0.3, d: 0.3, h: 2.2, color: '#5bc0de' }
+    ]
+  },
+  {
+    id: 'water-cooler',
+    name: '飲水機',
+    category: '設備',
+    w: 0.8,
+    d: 0.8,
+    boxes: [
+      { x: 0.05, y: 0.05, z: 0, w: 0.7, d: 0.7, h: 17, color: '#dfe5f0' },
+      { x: 0.15, y: 0.65, z: 11, w: 0.5, d: 0.1, h: 4, color: '#3b4252' },
+      { x: 0.15, y: 0.15, z: 17, w: 0.5, d: 0.5, h: 8, color: '#67b8e8' }
+    ]
+  },
+  {
+    id: 'potted-plant',
+    name: '綠植盆栽',
+    category: '裝飾',
+    w: 0.8,
+    d: 0.8,
+    boxes: [
+      { x: 0.12, y: 0.12, z: 0, w: 0.56, d: 0.56, h: 4.5, color: '#b5654a' },
+      { x: 0.15, y: 0.15, z: 4.5, w: 0.5, d: 0.5, h: 4.5, color: '#3f9a4f' },
+      { x: 0, y: 0, z: 8.5, w: 0.8, d: 0.8, h: 5.5, color: '#4fb35e' },
+      { x: 0.15, y: 0.15, z: 14, w: 0.5, d: 0.5, h: 4, color: '#6bd07a' }
+    ]
+  },
+  {
+    id: 'floor-lamp',
+    name: '落地立燈',
+    category: '裝飾',
+    w: 0.6,
+    d: 0.6,
+    boxes: [
+      { x: 0.1, y: 0.1, z: 0, w: 0.4, d: 0.4, h: 1.5, color: '#3b404d' },
+      { x: 0.25, y: 0.25, z: 1.5, w: 0.1, d: 0.1, h: 19, color: '#8f98ad' },
+      { x: 0.08, y: 0.08, z: 20.5, w: 0.44, d: 0.44, h: 5.5, color: '#f6d365' }
+    ]
+  }
+]
+
+const FURNITURE_BY_ID = new Map<string, FurnitureDef>(FURNITURE_CATALOG.map((d) => [d.id, d]))
+const FURNITURE_CATEGORIES = ['全部', '桌椅', '設備', '裝飾'] as const
+
+interface RotatedFurniture {
+  w: number
+  d: number
+  boxes: BoxPart[]
+  seatOffset?: { x: number; y: number }
+}
+
+/** 計算家具順時針旋轉後的足跡尺寸、子方塊與座位座標。 */
+function getRotatedFurniture(def: FurnitureDef, rotation: 0 | 1 | 2 | 3): RotatedFurniture {
+  let w = def.w
+  let d = def.d
+  let boxes = def.boxes.map((b) => ({ ...b }))
+  let seatOffset = def.seatOffset ? { ...def.seatOffset } : undefined
+  for (let i = 0; i < rotation; i++) {
+    const curW = w
+    const curD = d
+    boxes = boxes.map((b) => rotateBox(b, curW, curD))
+    if (seatOffset) seatOffset = rotateSeatOffset(seatOffset, curW, curD)
+    w = curD
+    d = curW
+  }
+  return { w, d, boxes, seatOffset }
+}
+
+/** 依等距視野拓樸排序家具方塊，確保任意旋轉角度皆不發生前後遮擋錯誤。 */
+function sortBoxesIso(boxes: BoxPart[]): BoxPart[] {
+  const n = boxes.length
+  const adj: number[][] = Array.from({ length: n }, () => [])
+  const indeg = new Int32Array(n)
+  const eps = 1e-4
+  const overlap = (a0: number, a1: number, b0: number, b1: number) => Math.min(a1, b1) - Math.max(a0, b0) > eps
+
+  for (let i = 0; i < n; i++) {
+    const a = boxes[i]
+    for (let j = i + 1; j < n; j++) {
+      const b = boxes[j]
+      const ox = overlap(a.x, a.x + a.w, b.x, b.x + b.w)
+      const oy = overlap(a.y, a.y + a.d, b.y, b.y + b.d)
+      const oz = overlap(a.z, a.z + a.h, b.z, b.z + b.h)
+      let aBehindB = false
+      let bBehindA = false
+      if (oy && oz) {
+        if (a.x + a.w <= b.x + eps) aBehindB = true
+        else if (b.x + b.w <= a.x + eps) bBehindA = true
+      }
+      if (ox && oz) {
+        if (a.y + a.d <= b.y + eps) aBehindB = true
+        else if (b.y + b.d <= a.y + eps) bBehindA = true
+      }
+      if (ox && oy) {
+        if (a.z + a.h <= b.z + eps) aBehindB = true
+        else if (b.z + b.h <= a.z + eps) bBehindA = true
+      }
+      if (aBehindB && !bBehindA) {
+        adj[i].push(j)
+        indeg[j]++
+      } else if (bBehindA && !aBehindB) {
+        adj[j].push(i)
+        indeg[i]++
+      }
+    }
+  }
+
+  const order: number[] = []
+  const queue: number[] = []
+  const depthKey = (b: BoxPart) => b.x + b.w * 0.5 + b.y + b.d * 0.5 + b.z * 0.01
+  for (let i = 0; i < n; i++) if (indeg[i] === 0) queue.push(i)
+  while (queue.length) {
+    queue.sort((i, j) => depthKey(boxes[i]) - depthKey(boxes[j]))
+    const cur = queue.shift()!
+    order.push(cur)
+    for (const nxt of adj[cur]) {
+      indeg[nxt]--
+      if (indeg[nxt] === 0) queue.push(nxt)
+    }
+  }
+  if (order.length < n) {
+    const seen = new Set(order)
+    const rest = boxes
+      .map((_, i) => i)
+      .filter((i) => !seen.has(i))
+      .sort((i, j) => depthKey(boxes[i]) - depthKey(boxes[j]))
+    order.push(...rest)
+  }
+  return order.map((i) => boxes[i])
+}
+
+/** 將單件家具渲染為獨立快取的 Prop（供局部更新 office.props 與拖曳預覽共用）。 */
+function buildFurnitureProp(placed: PlacedFurniture): Prop | null {
+  const def = FURNITURE_BY_ID.get(placed.furnitureId)
+  if (!def) return null
+  const rot = getRotatedFurniture(def, placed.rotation)
+  const orderedBoxes = sortBoxesIso(rot.boxes)
+  const maxH = orderedBoxes.reduce((m, b) => Math.max(m, b.z + b.h), 1)
+  const r: Footprint = { gx: placed.x, gy: placed.y, w: rot.w, d: rot.d }
+  const pad = 0.35
+  const x0 = Math.floor(project(r.gx - pad, r.gy + r.d + pad).x) - 4
+  const x1 = Math.ceil(project(r.gx + r.w + pad, r.gy - pad).x) + 4
+  const y0 = Math.floor(project(r.gx - pad, r.gy - pad, maxH + 2).y) - 4
+  const y1 = Math.ceil(project(r.gx + r.w + pad, r.gy + r.d + pad, 0).y) + 4
+  const sprite = document.createElement('canvas')
+  sprite.width = Math.max(1, x1 - x0)
+  sprite.height = Math.max(1, y1 - y0)
+  const pctx = sprite.getContext('2d')
+  if (!pctx) return null
+  pctx.imageSmoothingEnabled = false
+  pctx.translate(-x0, -y0)
+  fillFloorRect(pctx, r.gx + 0.08, r.gy + 0.08, r.w, r.d, 'rgba(10,12,24,0.22)')
+  for (const b of orderedBoxes) {
+    drawBox(pctx, r.gx + b.x, r.gy + b.y, b.z, b.w, b.d, b.h, palette(b.color))
+  }
+  return {
+    key: r.gx + r.w + r.gy + r.d,
+    rect: r,
+    sprite,
+    sx: x0 - office.minX,
+    sy: y0 - office.minY
+  }
+}
+
+/** 繪製家具選單上的迷你等距縮圖。 */
+function renderFurnitureThumbnail(def: FurnitureDef, canvasEl: HTMLCanvasElement): void {
+  const tctx = canvasEl.getContext('2d')
+  if (!tctx) return
+  tctx.clearRect(0, 0, canvasEl.width, canvasEl.height)
+  tctx.imageSmoothingEnabled = false
+  const ordered = sortBoxesIso(def.boxes)
+  const maxH = ordered.reduce((m, b) => Math.max(m, b.z + b.h), 1)
+  const x0 = project(0, def.d).x - 2
+  const x1 = project(def.w, 0).x + 2
+  const y0 = project(0, 0, maxH).y - 2
+  const y1 = project(def.w, def.d, 0).y + 2
+  const pw = Math.max(1, x1 - x0)
+  const ph = Math.max(1, y1 - y0)
+  const scale = Math.min((canvasEl.width - 6) / pw, (canvasEl.height - 4) / ph, 1.4)
+  tctx.save()
+  tctx.translate(
+    Math.round((canvasEl.width - pw * scale) / 2 - x0 * scale),
+    Math.round((canvasEl.height - ph * scale) / 2 - y0 * scale)
+  )
+  tctx.scale(scale, scale)
+  for (const b of ordered) {
+    drawBox(tctx, b.x, b.y, b.z, b.w, b.d, b.h, palette(b.color))
+  }
+  tctx.restore()
+}
+
+let placedFurniture: PlacedFurniture[] = []
+const customProps = new Map<string, Prop>()
+
+function footprintOf(item: PlacedFurniture): Footprint | null {
+  const def = FURNITURE_BY_ID.get(item.furnitureId)
+  if (!def) return null
+  const rot = getRotatedFurniture(def, item.rotation)
+  return { gx: item.x, gy: item.y, w: rot.w, d: rot.d }
+}
+
+function rectsOverlap(a: Footprint, b: Footprint): boolean {
+  const eps = 1e-4
+  return a.gx < b.gx + b.w - eps && a.gx + a.w > b.gx + eps && a.gy < b.gy + b.d - eps && a.gy + a.d > b.gy + eps
+}
+
+interface PlacementCheck {
+  ok: boolean
+  reason?: string
+}
+
+/** 檢查候選家具位置是否未超出邊界、不與既有障礙物重疊，且不堵死門洞或座位。 */
+function validatePlacement(candidate: PlacedFurniture, ignorePlacedId?: string): PlacementCheck {
+  const def = FURNITURE_BY_ID.get(candidate.furnitureId)
+  if (!def) return { ok: false, reason: '未知家具' }
+  const rot = getRotatedFurniture(def, candidate.rotation)
+  const rect: Footprint = { gx: candidate.x, gy: candidate.y, w: rot.w, d: rot.d }
+
+  if (rect.gx < 0 || rect.gy < 0 || rect.gx + rect.w > GRID_W || rect.gy + rect.d > GRID_H) {
+    return { ok: false, reason: '超出空間邊界' }
+  }
+  for (const s of baseSolids) {
+    if (rectsOverlap(rect, s)) return { ok: false, reason: '與既有設施重疊' }
+  }
+  const otherCustomSolids: Footprint[] = []
+  for (const item of placedFurniture) {
+    if (item.id === ignorePlacedId) continue
+    const f = footprintOf(item)
+    if (!f) continue
+    if (rectsOverlap(rect, f)) return { ok: false, reason: '與其他家具重疊' }
+    const itemDef = FURNITURE_BY_ID.get(item.furnitureId)
+    if (!itemDef?.walkable) otherCustomSolids.push(f)
+  }
+
+  if (!def.walkable) {
+    const conn = nav.validateConnectivity([...baseSolids, ...otherCustomSolids, rect], baseSolids)
+    if (!conn.ok) {
+      return { ok: false, reason: conn.reason === 'seat' ? '會堵死座位通道' : '會堵死門洞通道' }
+    }
+  }
+  return { ok: true }
+}
+
+function saveLayoutToStorage(): void {
+  const layout: OfficeLayout = {
+    w: GRID_W,
+    d: GRID_H,
+    furniture: placedFurniture
+  }
+  try {
+    localStorage.setItem(LAYOUT_LOCAL_KEY, JSON.stringify(layout))
+  } catch {
+    // 忽略 storage 配額錯誤
+  }
+}
+
+/**
+ * 僅局部更新指定的家具 Prop（不重建底圖與其他既定 Props），
+ * 並合併排序 office.props、重建 NavGrid 與儲存至 localStorage。
+ */
+function commitLayoutChange(changedIds: string[], removeIds: string[] = [], persist = true): void {
+  for (const id of removeIds) customProps.delete(id)
+  for (const id of changedIds) {
+    const item = placedFurniture.find((p) => p.id === id)
+    if (!item) {
+      customProps.delete(id)
+      continue
+    }
+    const prop = buildFurnitureProp(item)
+    if (prop) customProps.set(id, prop)
+    else customProps.delete(id)
+  }
+
+  const mergedProps = [...baseProps, ...customProps.values()].sort((a, b) => a.key - b.key)
+  office.props.splice(0, office.props.length, ...mergedProps)
+
+  const customSolids: Footprint[] = []
+  for (const item of placedFurniture) {
+    const itemDef = FURNITURE_BY_ID.get(item.furnitureId)
+    if (itemDef?.walkable) continue
+    const f = footprintOf(item)
+    if (f) customSolids.push(f)
+  }
+  office.solids.splice(0, office.solids.length, ...baseSolids, ...customSolids)
+  nav.rebuild(office.solids)
+
+  // 若場上有小人正在走路且舊路徑被新家具擋住，立即重新尋路避免穿模
+  for (const ch of sim.chars.values()) {
+    if (ch.mode === 'walking' && ch.path.some((p) => !nav.isFreeAt(p.gx, p.gy))) {
+      const goal = ch.path[ch.path.length - 1]
+      const nextPath = goal ? nav.findPath(ch, goal) : null
+      if (nextPath && nextPath.length) ch.path = nextPath
+      else {
+        ch.mode = 'standing'
+        ch.path = []
+      }
+    }
+  }
+
+  if (persist) saveLayoutToStorage()
+  refreshEditUi()
+  kick()
+}
+
+function loadLayoutFromStorage(): void {
+  let loaded: OfficeLayout = DEFAULT_LAYOUT
+  try {
+    const raw = localStorage.getItem(LAYOUT_LOCAL_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<OfficeLayout>
+      if (parsed && Array.isArray(parsed.furniture)) {
+        loaded = { w: GRID_W, d: GRID_H, furniture: parsed.furniture }
+      }
+    }
+  } catch {
+    loaded = DEFAULT_LAYOUT
+  }
+
+  placedFurniture = []
+  customProps.clear()
+  const changed: string[] = []
+  for (const rawItem of loaded.furniture) {
+    if (!rawItem || typeof rawItem.id !== 'string' || typeof rawItem.furnitureId !== 'string') continue
+    if (!FURNITURE_BY_ID.has(rawItem.furnitureId)) continue
+    if (typeof rawItem.x !== 'number' || typeof rawItem.y !== 'number' || !Number.isFinite(rawItem.x) || !Number.isFinite(rawItem.y)) continue
+    const rot = rawItem.rotation
+    if (rot !== 0 && rot !== 1 && rot !== 2 && rot !== 3) continue
+    const candidate: PlacedFurniture = {
+      id: rawItem.id,
+      furnitureId: rawItem.furnitureId,
+      x: Math.round(rawItem.x * 2) / 2,
+      y: Math.round(rawItem.y * 2) / 2,
+      rotation: rot
+    }
+    if (!validatePlacement(candidate).ok) continue
+    placedFurniture.push(candidate)
+    changed.push(candidate.id)
+  }
+  commitLayoutChange(changed, [], false)
+}
+
+// --- 編輯模式狀態、UI 與碰撞預覽 -----------------------------------------------------------
+
+const editToggleBtn = el<HTMLButtonElement>('editToggle')
+const editBannerEl = el<HTMLDivElement>('editBanner')
+const editHintEl = el<HTMLSpanElement>('editHint')
+const editRotateBtn = el<HTMLButtonElement>('editRotate')
+const editDeleteBtn = el<HTMLButtonElement>('editDelete')
+const editClearBtn = el<HTMLButtonElement>('editClear')
+const editDoneBtn = el<HTMLButtonElement>('editDone')
+const furnitureBarEl = el<HTMLDivElement>('furnitureBar')
+const furnitureTabsEl = el<HTMLDivElement>('furnitureTabs')
+const furnitureCountEl = el<HTMLSpanElement>('furnitureCount')
+const furnitureListEl = el<HTMLDivElement>('furnitureList')
+
+let editMode = false
+let activeCategory: (typeof FURNITURE_CATEGORIES)[number] = '全部'
+let placingDef: FurnitureDef | null = null
+let placingRot: 0 | 1 | 2 | 3 = 0
+let selectedPlacedId: string | null = null
+let hoverGrid: { gx: number; gy: number } | null = null
+let previewCache: { key: string; prop: Prop | null } = { key: '', prop: null }
+
+interface EditDragState {
+  mode: 'place' | 'move'
+  pointerId: number
+  startX: number
+  startY: number
+  moved: boolean
+  furnitureId: string
+  placedId?: string
+  origX: number
+  origY: number
+  origRot: 0 | 1 | 2 | 3
+  grabOffsetX: number
+  grabOffsetY: number
+  gx: number
+  gy: number
+  rot: 0 | 1 | 2 | 3
+}
+
+let editDrag: EditDragState | null = null
+let paletteDrag: { def: FurnitureDef; pointerId: number; startX: number; startY: number; active: boolean } | null = null
+
+function snapHalf(v: number): number {
+  return Math.round(v * 2) / 2
+}
+
+function clientToBitmap(clientX: number, clientY: number): { wx: number; wy: number } {
+  const rect = canvas.getBoundingClientRect()
+  return {
+    wx: (clientX - rect.left - view.originX()) / view.zoom,
+    wy: (clientY - rect.top - view.originY()) / view.zoom
+  }
+}
+
+function clientToGridRaw(clientX: number, clientY: number): { gx: number; gy: number } {
+  const { wx, wy } = clientToBitmap(clientX, clientY)
+  const pt = unproject(wx, wy, -office.minX, -office.minY, 0)
+  return { gx: pt.x, gy: pt.y }
+}
+
+function getPreviewCandidate(): { item: PlacedFurniture; ignoreId?: string } | null {
+  if (editDrag) {
+    return {
+      item: {
+        id: editDrag.placedId ?? '__preview__',
+        furnitureId: editDrag.furnitureId,
+        x: editDrag.gx,
+        y: editDrag.gy,
+        rotation: editDrag.rot
+      },
+      ignoreId: editDrag.placedId
+    }
+  }
+  if (placingDef && hoverGrid) {
+    const rot = getRotatedFurniture(placingDef, placingRot)
+    return {
+      item: {
+        id: '__preview__',
+        furnitureId: placingDef.id,
+        x: snapHalf(hoverGrid.gx - rot.w / 2),
+        y: snapHalf(hoverGrid.gy - rot.d / 2),
+        rotation: placingRot
+      }
+    }
+  }
+  return null
+}
+
+function getCachedPreviewProp(item: PlacedFurniture): Prop | null {
+  const key = `${item.furnitureId}|${item.x}|${item.y}|${item.rotation}`
+  if (previewCache.key !== key) {
+    previewCache = { key, prop: buildFurnitureProp(item) }
+  }
+  return previewCache.prop
+}
+
+function hitTestPlaced(wx: number, wy: number): PlacedFurniture | null {
+  const candidates = placedFurniture
+    .map((item) => ({ item, prop: customProps.get(item.id) }))
+    .filter((entry): entry is { item: PlacedFurniture; prop: Prop } => Boolean(entry.prop))
+    .sort((a, b) => b.prop.key - a.prop.key)
+
+  for (const { item, prop } of candidates) {
+    const lx = Math.floor(wx - prop.sx)
+    const ly = Math.floor(wy - prop.sy)
+    if (lx >= 0 && ly >= 0 && lx < prop.sprite.width && ly < prop.sprite.height) {
+      const pctx = prop.sprite.getContext('2d')
+      if (pctx) {
+        const alpha = pctx.getImageData(lx, ly, 1, 1).data[3]
+        if (alpha > 20) return item
+      }
+    }
+  }
+
+  const pt = unproject(wx, wy, -office.minX, -office.minY, 0)
+  for (const { item, prop } of candidates) {
+    const r = prop.rect
+    if (pt.x >= r.gx && pt.x <= r.gx + r.w && pt.y >= r.gy && pt.y <= r.gy + r.d) {
+      return item
+    }
+  }
+  return null
+}
+
+function drawIsoQuad(c: CanvasRenderingContext2D, gx: number, gy: number, w: number, d: number): void {
+  const pts = [project(gx, gy), project(gx + w, gy), project(gx + w, gy + d), project(gx, gy + d)]
+  c.beginPath()
+  pts.forEach((p, idx) => {
+    const sx = view.originX() + (p.x - office.minX) * view.zoom
+    const sy = view.originY() + (p.y - office.minY) * view.zoom
+    if (idx === 0) c.moveTo(sx, sy)
+    else c.lineTo(sx, sy)
+  })
+  c.closePath()
+}
+
+/** 繪製編輯模式覆蓋層：參考格線、已選中家具外框與紅綠碰撞預覽框。 */
+function drawEditOverlay(c: CanvasRenderingContext2D): void {
+  c.save()
+
+  // 微弱等距參考格線，輔助對齊擺放
+  c.strokeStyle = 'rgba(255, 255, 255, 0.06)'
+  c.lineWidth = 1
+  for (let gx = 0; gx <= GRID_W; gx++) {
+    const a = project(gx, 0)
+    const b = project(gx, GRID_H)
+    c.beginPath()
+    c.moveTo(view.originX() + (a.x - office.minX) * view.zoom, view.originY() + (a.y - office.minY) * view.zoom)
+    c.lineTo(view.originX() + (b.x - office.minX) * view.zoom, view.originY() + (b.y - office.minY) * view.zoom)
+    c.stroke()
+  }
+  for (let gy = 0; gy <= GRID_H; gy++) {
+    const a = project(0, gy)
+    const b = project(GRID_W, gy)
+    c.beginPath()
+    c.moveTo(view.originX() + (a.x - office.minX) * view.zoom, view.originY() + (a.y - office.minY) * view.zoom)
+    c.lineTo(view.originX() + (b.x - office.minX) * view.zoom, view.originY() + (b.y - office.minY) * view.zoom)
+    c.stroke()
+  }
+
+  // 已選中的家具高亮標示
+  if (selectedPlacedId) {
+    const sel = placedFurniture.find((p) => p.id === selectedPlacedId)
+    const f = sel ? footprintOf(sel) : null
+    if (f) {
+      drawIsoQuad(c, f.gx, f.gy, f.w, f.d)
+      c.fillStyle = editDrag?.placedId === selectedPlacedId ? 'rgba(96, 165, 250, 0.16)' : 'rgba(240, 179, 90, 0.22)'
+      c.fill()
+      c.strokeStyle = editDrag?.placedId === selectedPlacedId ? 'rgba(147, 197, 253, 0.85)' : '#f0b35a'
+      c.lineWidth = 2
+      if (editDrag?.placedId === selectedPlacedId) c.setLineDash([4, 3])
+      c.stroke()
+      c.setLineDash([])
+    }
+  }
+
+  // 拖曳或放置預覽：半透明精靈 + 紅/綠碰撞預覽框
+  const preview = getPreviewCandidate()
+  if (preview) {
+    const def = FURNITURE_BY_ID.get(preview.item.furnitureId)
+    if (def) {
+      const rot = getRotatedFurniture(def, preview.item.rotation)
+      const check = validatePlacement(preview.item, preview.ignoreId)
+      const prop = getCachedPreviewProp(preview.item)
+
+      drawIsoQuad(c, preview.item.x, preview.item.y, rot.w, rot.d)
+      c.fillStyle = check.ok ? 'rgba(34, 197, 94, 0.28)' : 'rgba(239, 68, 68, 0.34)'
+      c.fill()
+      c.strokeStyle = check.ok ? '#22c55e' : '#ef4444'
+      c.lineWidth = 2
+      c.stroke()
+
+      if (prop) {
+        c.save()
+        c.globalAlpha = check.ok ? 0.78 : 0.56
+        c.imageSmoothingEnabled = view.zoom < 1
+        c.drawImage(
+          prop.sprite,
+          view.originX() + prop.sx * view.zoom,
+          view.originY() + prop.sy * view.zoom,
+          prop.sprite.width * view.zoom,
+          prop.sprite.height * view.zoom
+        )
+        c.restore()
+      }
+
+      if (!check.ok && check.reason) {
+        const center = project(preview.item.x + rot.w / 2, preview.item.y + rot.d / 2, 18)
+        const tx = view.originX() + (center.x - office.minX) * view.zoom
+        const ty = view.originY() + (center.y - office.minY) * view.zoom - 12
+        c.font = '600 11px system-ui, -apple-system, sans-serif'
+        const tw = c.measureText(check.reason).width + 14
+        const rx = Math.round(tx - tw / 2)
+        const ry = Math.round(ty - 18)
+        c.fillStyle = 'rgba(127, 29, 29, 0.92)'
+        c.strokeStyle = '#ef4444'
+        c.lineWidth = 1
+        c.beginPath()
+        c.roundRect(rx, ry, tw, 20, 5)
+        c.fill()
+        c.stroke()
+        c.fillStyle = '#fee2e2'
+        c.textAlign = 'center'
+        c.textBaseline = 'middle'
+        c.fillText(check.reason, tx, ry + 10)
+      }
+    }
+  }
+
+  c.restore()
+}
+
+function renderFurniturePalette(): void {
+  furnitureTabsEl.replaceChildren()
+  for (const cat of FURNITURE_CATEGORIES) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `furn-tab${activeCategory === cat ? ' is-active' : ''}`
+    btn.textContent = cat
+    btn.addEventListener('click', () => {
+      activeCategory = cat
+      renderFurniturePalette()
+    })
+    furnitureTabsEl.append(btn)
+  }
+
+  furnitureListEl.replaceChildren()
+  const items = activeCategory === '全部' ? FURNITURE_CATALOG : FURNITURE_CATALOG.filter((d) => d.category === activeCategory)
+  for (const def of items) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.dataset.furnId = def.id
+    btn.className = `furn-item${placingDef?.id === def.id ? ' is-selected' : ''}`
+    btn.title = `${def.name} (${def.w}×${def.d}) - 點選或拖曳至辦公室放置`
+
+    const thumb = document.createElement('canvas')
+    thumb.className = 'furn-thumb'
+    thumb.width = 48
+    thumb.height = 40
+    renderFurnitureThumbnail(def, thumb)
+
+    const name = document.createElement('span')
+    name.className = 'furn-name'
+    name.textContent = def.name
+
+    const size = document.createElement('span')
+    size.className = 'furn-size'
+    size.textContent = `${def.w}×${def.d}`
+
+    btn.append(thumb, name, size)
+
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      paletteDrag = { def, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, active: false }
+    })
+    btn.addEventListener('click', () => {
+      if (placingDef?.id === def.id) {
+        placingDef = null
+      } else {
+        placingDef = def
+        placingRot = 0
+        selectedPlacedId = null
+      }
+      refreshEditUi()
+      requestDraw()
+    })
+    furnitureListEl.append(btn)
+  }
+}
+
+function refreshEditUi(): void {
+  editToggleBtn.classList.toggle('on', editMode)
+  editBannerEl.hidden = !editMode
+  furnitureBarEl.hidden = !editMode
+  canvas.classList.toggle('editing', editMode)
+  furnitureCountEl.textContent = `已擺放 ${placedFurniture.length} 件自訂家具`
+
+  const selItem = selectedPlacedId ? placedFurniture.find((p) => p.id === selectedPlacedId) : undefined
+  if (selectedPlacedId && !selItem) selectedPlacedId = null
+
+  const canRotate = Boolean(placingDef || selectedPlacedId)
+  const canDelete = Boolean(selectedPlacedId)
+  editRotateBtn.disabled = !canRotate
+  editDeleteBtn.disabled = !canDelete
+  editClearBtn.disabled = placedFurniture.length === 0
+
+  if (placingDef) {
+    editHintEl.textContent = `放置中：${placingDef.name} · 拖曳或點擊放置 · [R] 旋轉 · [Esc] 取消`
+  } else if (selItem) {
+    const def = FURNITURE_BY_ID.get(selItem.furnitureId)
+    editHintEl.textContent = `已選取：${def?.name ?? selItem.furnitureId} · 拖曳移動 · [R] 旋轉 · [Del] 刪除`
+  } else {
+    editHintEl.textContent = '點選或拖曳下方家具放置，或點擊場上家具調整位置 · [R] 旋轉 · [Del] 刪除 · [Esc] 結束'
+  }
+
+  for (let i = 0; i < furnitureListEl.children.length; i++) {
+    const child = furnitureListEl.children[i]
+    if (!(child instanceof HTMLElement)) continue
+    child.classList.toggle('is-selected', Boolean(placingDef && child.dataset.furnId === placingDef.id))
+  }
+}
+
+function setEditMode(on: boolean): void {
+  if (editMode === on) return
+  editMode = on
+  editDrag = null
+  paletteDrag = null
+  hoverGrid = null
+  if (on) {
+    select(null)
+    if (needsChip.open) needsChip.close()
+    world.whiteboardHover = false
+    canvas.classList.remove('pointer')
+    renderFurniturePalette()
+  } else {
+    placingDef = null
+    selectedPlacedId = null
+    canvas.classList.remove('can-grab', 'grabbing')
+  }
+  refreshEditUi()
+  requestDraw()
+}
+
+function rotateCurrentTarget(): void {
+  if (!editMode) return
+  if (editDrag) {
+    editDrag.rot = ((editDrag.rot + 1) % 4) as 0 | 1 | 2 | 3
+    if (editDrag.mode === 'place') placingRot = editDrag.rot
+    requestDraw()
+    return
+  }
+  if (placingDef) {
+    placingRot = ((placingRot + 1) % 4) as 0 | 1 | 2 | 3
+    requestDraw()
+    return
+  }
+  if (selectedPlacedId) {
+    const item = placedFurniture.find((p) => p.id === selectedPlacedId)
+    if (!item) return
+    const nextRot = ((item.rotation + 1) % 4) as 0 | 1 | 2 | 3
+    const candidate: PlacedFurniture = { ...item, rotation: nextRot }
+    const check = validatePlacement(candidate, item.id)
+    if (!check.ok) {
+      toast(check.reason ? `無法旋轉：${check.reason}` : '此處空間不足，無法旋轉', true)
+      return
+    }
+    item.rotation = nextRot
+    commitLayoutChange([item.id])
+  }
+}
+
+function deleteSelectedFurniture(): void {
+  if (!editMode || !selectedPlacedId) return
+  const targetId = selectedPlacedId
+  const idx = placedFurniture.findIndex((p) => p.id === targetId)
+  if (idx < 0) return
+  placedFurniture.splice(idx, 1)
+  selectedPlacedId = null
+  if (editDrag?.placedId === targetId) editDrag = null
+  commitLayoutChange([], [targetId])
+}
+
+editToggleBtn.addEventListener('click', () => setEditMode(!editMode))
+editDoneBtn.addEventListener('click', () => setEditMode(false))
+editRotateBtn.addEventListener('click', rotateCurrentTarget)
+editDeleteBtn.addEventListener('click', deleteSelectedFurniture)
+editClearBtn.addEventListener('click', () => {
+  if (placedFurniture.length === 0) return
+  const removedIds = placedFurniture.map((p) => p.id)
+  placedFurniture = []
+  selectedPlacedId = null
+  editDrag = null
+  commitLayoutChange([], removedIds)
+  toast('已清除所有自訂家具配置')
+})
+
+window.addEventListener('pointermove', (e) => {
+  if (!paletteDrag || paletteDrag.pointerId !== e.pointerId) return
+  if (!paletteDrag.active && Math.hypot(e.clientX - paletteDrag.startX, e.clientY - paletteDrag.startY) > 6) {
+    paletteDrag.active = true
+    placingDef = paletteDrag.def
+    placingRot = 0
+    selectedPlacedId = null
+    refreshEditUi()
+  }
+  if (paletteDrag.active) {
+    hoverGrid = clientToGridRaw(e.clientX, e.clientY)
+    requestDraw()
+  }
+})
+
+window.addEventListener('pointerup', (e) => {
+  if (!paletteDrag || paletteDrag.pointerId !== e.pointerId) return
+  const pd = paletteDrag
+  paletteDrag = null
+  if (!pd.active) return
+  const rect = canvas.getBoundingClientRect()
+  const insideCanvas = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom
+  const overBar = furnitureBarEl.contains(e.target as Node) || editBannerEl.contains(e.target as Node)
+  if (insideCanvas && !overBar && placingDef) {
+    const raw = clientToGridRaw(e.clientX, e.clientY)
+    const rot = getRotatedFurniture(placingDef, placingRot)
+    const gx = snapHalf(raw.gx - rot.w / 2)
+    const gy = snapHalf(raw.gy - rot.d / 2)
+    const candidate: PlacedFurniture = {
+      id: `furn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      furnitureId: placingDef.id,
+      x: gx,
+      y: gy,
+      rotation: placingRot
+    }
+    const check = validatePlacement(candidate)
+    if (check.ok) {
+      placedFurniture.push(candidate)
+      selectedPlacedId = candidate.id
+      commitLayoutChange([candidate.id])
+    } else {
+      toast(check.reason ? `無法放置：${check.reason}` : '無法放置於此處', true)
+      requestDraw()
+    }
+  }
+})
+
+window.addEventListener('pointercancel', (e) => {
+  if (paletteDrag && paletteDrag.pointerId === e.pointerId) {
+    paletteDrag = null
+  }
+})
 
 // --- drawing ---------------------------------------------------------------------------------
 
@@ -88,6 +1030,7 @@ function draw(): void {
   c.imageSmoothingEnabled = view.zoom < 1
   c.imageSmoothingQuality = 'high'
   c.drawImage(world.canvas, view.originX(), view.originY(), office.width * view.zoom, office.height * view.zoom)
+  if (editMode) drawEditOverlay(c)
   zoomLabel.textContent = `${Math.round(view.zoom * 100)}%`
   placeNotes()
 }
@@ -136,6 +1079,8 @@ function kick(): void {
   }
 }
 
+loadLayoutFromStorage()
+
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) kick()
 })
@@ -161,16 +1106,132 @@ resize()
 
 let drag: { id: number; x: number; y: number; startX: number; startY: number; moved: boolean } | null = null
 
+canvas.addEventListener('contextmenu', (e) => {
+  if (editMode) e.preventDefault()
+})
+
+canvas.addEventListener('pointerleave', () => {
+  if (!editMode || editDrag) return
+  if (hoverGrid) {
+    hoverGrid = null
+    requestDraw()
+  }
+  canvas.classList.remove('can-grab')
+})
+
 canvas.addEventListener('pointerdown', (e) => {
+  if (editMode) {
+    if (e.button === 1 || e.button === 2) {
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false }
+      canvas.setPointerCapture(e.pointerId)
+      return
+    }
+    if (e.button !== 0) return
+
+    const { wx, wy } = clientToBitmap(e.clientX, e.clientY)
+    const raw = clientToGridRaw(e.clientX, e.clientY)
+
+    if (placingDef) {
+      const rot = getRotatedFurniture(placingDef, placingRot)
+      const gx = snapHalf(raw.gx - rot.w / 2)
+      const gy = snapHalf(raw.gy - rot.d / 2)
+      hoverGrid = raw
+      editDrag = {
+        mode: 'place',
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+        furnitureId: placingDef.id,
+        origX: gx,
+        origY: gy,
+        origRot: placingRot,
+        grabOffsetX: rot.w / 2,
+        grabOffsetY: rot.d / 2,
+        gx,
+        gy,
+        rot: placingRot
+      }
+      canvas.setPointerCapture(e.pointerId)
+      requestDraw()
+      return
+    }
+
+    const hit = hitTestPlaced(wx, wy)
+    if (hit) {
+      selectedPlacedId = hit.id
+      editDrag = {
+        mode: 'move',
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+        furnitureId: hit.furnitureId,
+        placedId: hit.id,
+        origX: hit.x,
+        origY: hit.y,
+        origRot: hit.rotation,
+        grabOffsetX: raw.gx - hit.x,
+        grabOffsetY: raw.gy - hit.y,
+        gx: hit.x,
+        gy: hit.y,
+        rot: hit.rotation
+      }
+      canvas.setPointerCapture(e.pointerId)
+      canvas.classList.add('grabbing')
+      refreshEditUi()
+      requestDraw()
+      return
+    }
+
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false }
+    canvas.setPointerCapture(e.pointerId)
+    return
+  }
+
   drag = { id: e.pointerId, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false }
   canvas.setPointerCapture(e.pointerId)
 })
+
 canvas.addEventListener('pointermove', (e) => {
+  if (editMode) {
+    if (editDrag && editDrag.pointerId === e.pointerId) {
+      const raw = clientToGridRaw(e.clientX, e.clientY)
+      if (!editDrag.moved && Math.hypot(e.clientX - editDrag.startX, e.clientY - editDrag.startY) > 3) {
+        editDrag.moved = true
+      }
+      if (editDrag.mode === 'place') {
+        const def = FURNITURE_BY_ID.get(editDrag.furnitureId)
+        if (def) {
+          const rot = getRotatedFurniture(def, editDrag.rot)
+          editDrag.gx = snapHalf(raw.gx - rot.w / 2)
+          editDrag.gy = snapHalf(raw.gy - rot.d / 2)
+          hoverGrid = raw
+        }
+      } else {
+        editDrag.gx = snapHalf(raw.gx - editDrag.grabOffsetX)
+        editDrag.gy = snapHalf(raw.gy - editDrag.grabOffsetY)
+      }
+      requestDraw()
+      return
+    }
+
+    if (!drag || drag.id !== e.pointerId) {
+      if (placingDef) {
+        hoverGrid = clientToGridRaw(e.clientX, e.clientY)
+        canvas.classList.remove('can-grab')
+        requestDraw()
+      } else {
+        const { wx, wy } = clientToBitmap(e.clientX, e.clientY)
+        canvas.classList.toggle('can-grab', hitTestPlaced(wx, wy) !== null)
+      }
+      return
+    }
+  }
+
   if (!drag || drag.id !== e.pointerId) {
     // 滑鼠懸停在牆面白板時顯示指標與高光
-    const rect = canvas.getBoundingClientRect()
-    const wx = (e.clientX - rect.left - view.originX()) / view.zoom
-    const wy = (e.clientY - rect.top - view.originY()) / view.zoom
+    const { wx, wy } = clientToBitmap(e.clientX, e.clientY)
     const overWb = !world.hitTest(wx, wy) && world.hitTestWhiteboard(wx, wy)
     if (overWb !== world.whiteboardHover) {
       world.whiteboardHover = overWb
@@ -188,17 +1249,72 @@ canvas.addEventListener('pointermove', (e) => {
   view.panBy(e.clientX - drag.x, e.clientY - drag.y)
   drag.x = e.clientX
   drag.y = e.clientY
+  if (editMode && placingDef) hoverGrid = clientToGridRaw(e.clientX, e.clientY)
   requestDraw()
 })
+
 canvas.addEventListener('pointerup', (e) => {
+  if (editMode && editDrag && editDrag.pointerId === e.pointerId) {
+    const activeDrag = editDrag
+    editDrag = null
+    canvas.classList.remove('grabbing')
+
+    if (activeDrag.mode === 'place') {
+      const candidate: PlacedFurniture = {
+        id: `furn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        furnitureId: activeDrag.furnitureId,
+        x: activeDrag.gx,
+        y: activeDrag.gy,
+        rotation: activeDrag.rot
+      }
+      const check = validatePlacement(candidate)
+      if (check.ok) {
+        placedFurniture.push(candidate)
+        selectedPlacedId = candidate.id
+        commitLayoutChange([candidate.id])
+      } else {
+        toast(check.reason ? `無法放置：${check.reason}` : '無法放置於此處', true)
+        requestDraw()
+      }
+      return
+    }
+
+    // 移動已擺放的家具：僅於放開滑鼠且通過檢查時才局部更新 office.props 與 localStorage
+    if (activeDrag.moved && activeDrag.placedId) {
+      const item = placedFurniture.find((p) => p.id === activeDrag.placedId)
+      if (item && (activeDrag.gx !== activeDrag.origX || activeDrag.gy !== activeDrag.origY || activeDrag.rot !== activeDrag.origRot)) {
+        const candidate: PlacedFurniture = { ...item, x: activeDrag.gx, y: activeDrag.gy, rotation: activeDrag.rot }
+        const check = validatePlacement(candidate, item.id)
+        if (check.ok) {
+          item.x = activeDrag.gx
+          item.y = activeDrag.gy
+          item.rotation = activeDrag.rot
+          commitLayoutChange([item.id])
+        } else {
+          toast(check.reason ? `無法移動：${check.reason}` : '無法移動至此位置', true)
+          requestDraw()
+        }
+      } else {
+        requestDraw()
+      }
+    }
+    return
+  }
+
   if (!drag || drag.id !== e.pointerId) return
   const wasClick = !drag.moved
   drag = null
   canvas.classList.remove('drag')
   if (wasClick) {
-    const rect = canvas.getBoundingClientRect()
-    const wx = (e.clientX - rect.left - view.originX()) / view.zoom
-    const wy = (e.clientY - rect.top - view.originY()) / view.zoom
+    if (editMode) {
+      if (e.button === 0 && !placingDef && selectedPlacedId) {
+        selectedPlacedId = null
+        refreshEditUi()
+        requestDraw()
+      }
+      return
+    }
+    const { wx, wy } = clientToBitmap(e.clientX, e.clientY)
     const hitChar = world.hitTest(wx, wy)
     if (hitChar) {
       select(hitChar)
@@ -210,7 +1326,13 @@ canvas.addEventListener('pointerup', (e) => {
     }
   }
 })
-canvas.addEventListener('pointercancel', () => {
+
+canvas.addEventListener('pointercancel', (e) => {
+  if (editDrag && editDrag.pointerId === e.pointerId) {
+    editDrag = null
+    canvas.classList.remove('grabbing')
+    requestDraw()
+  }
   drag = null
   canvas.classList.remove('drag')
 })
@@ -233,6 +1355,7 @@ function fitView(): void {
   else view.fit()
 }
 canvas.addEventListener('dblclick', () => {
+  if (editMode) return
   fitView()
   requestDraw()
 })
@@ -266,6 +1389,43 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') boardUi.handleEscape()
     return
   }
+  const activeTag = (document.activeElement as HTMLElement | null)?.tagName
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
+
+  if (editMode) {
+    if (e.key === 'r' || e.key === 'R') {
+      e.preventDefault()
+      rotateCurrentTarget()
+      return
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (selectedPlacedId) {
+        e.preventDefault()
+        deleteSelectedFurniture()
+      }
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      if (editDrag) {
+        editDrag = null
+        canvas.classList.remove('grabbing')
+        requestDraw()
+      } else if (placingDef) {
+        placingDef = null
+        refreshEditUi()
+        requestDraw()
+      } else if (selectedPlacedId) {
+        selectedPlacedId = null
+        refreshEditUi()
+        requestDraw()
+      } else {
+        setEditMode(false)
+      }
+      return
+    }
+  }
+
   if (e.key === '+' || e.key === '=') {
     autoFit = false
     view.step(1)

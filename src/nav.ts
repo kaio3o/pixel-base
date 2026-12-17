@@ -1,7 +1,7 @@
 // Walkable-area grid and A* path finding. Cells are 0.5 tile; a cell is blocked when its centre
 // lies within `radius` of any solid footprint (so a character body fits through gaps).
 
-import { GRID_H, GRID_W } from './rooms'
+import { DESKS, DOORS, GRID_H, GRID_W } from './rooms'
 import type { Footprint } from './scene'
 
 export const CELL = 0.5
@@ -11,13 +11,45 @@ export interface Pos {
   gy: number
 }
 
+export interface ConnectivityResult {
+  ok: boolean
+  reason?: 'seat' | 'door'
+}
+
+interface DoorGap {
+  axis: 'x' | 'y'
+  fixed: number
+  from: number
+  to: number
+}
+
+function getDoorGaps(): DoorGap[] {
+  const gaps: DoorGap[] = []
+  for (const [from, to] of DOORS.gy8) gaps.push({ axis: 'y', fixed: 8, from, to })
+  for (const [from, to] of DOORS.gx11) gaps.push({ axis: 'x', fixed: 11, from, to })
+  for (const [from, to] of DOORS.gx6) gaps.push({ axis: 'x', fixed: 6, from, to })
+  for (const [from, to] of DOORS.gx16) gaps.push({ axis: 'x', fixed: 16, from, to })
+  return gaps
+}
+
 export class NavGrid {
   readonly cols = Math.round(GRID_W / CELL)
   readonly rows = Math.round(GRID_H / CELL)
   private readonly blocked: Uint8Array
+  private readonly radius: number
 
   constructor(solids: Footprint[], radius = 0.18) {
+    this.radius = radius
     this.blocked = new Uint8Array(this.cols * this.rows)
+    this.rebuild(solids, radius)
+  }
+
+  /** 依據最新的障礙物足跡原地重建導航網格，確保既有模擬實體即時套用。 */
+  rebuild(solids: Footprint[], radius = this.radius): void {
+    this.rasterize(solids, radius, this.blocked)
+  }
+
+  private rasterize(solids: Footprint[], radius: number, out: Uint8Array): void {
     for (let cy = 0; cy < this.rows; cy++) {
       for (let cx = 0; cx < this.cols; cx++) {
         const gx = (cx + 0.5) * CELL
@@ -31,9 +63,130 @@ export class NavGrid {
             }
           }
         }
-        this.blocked[cy * this.cols + cx] = b ? 1 : 0
+        out[cy * this.cols + cx] = b ? 1 : 0
       }
     }
+  }
+
+  /** 計算每個門洞兩側同時可通行的細胞配對清單。 */
+  private doorPassages(grid: Uint8Array): Array<Array<[number, number]>> {
+    const gaps = getDoorGaps()
+    return gaps.map((gap) => {
+      const pairs: Array<[number, number]> = []
+      if (gap.axis === 'y') {
+        const cyA = this.cellY(gap.fixed - CELL * 0.5)
+        const cyB = this.cellY(gap.fixed + CELL * 0.5)
+        for (let cx = 0; cx < this.cols; cx++) {
+          const gx = (cx + 0.5) * CELL
+          if (gx <= gap.from || gx >= gap.to) continue
+          const a = cyA * this.cols + cx
+          const b = cyB * this.cols + cx
+          if (grid[a] === 0 && grid[b] === 0) pairs.push([a, b])
+        }
+      } else {
+        const cxA = this.cellX(gap.fixed - CELL * 0.5)
+        const cxB = this.cellX(gap.fixed + CELL * 0.5)
+        for (let cy = 0; cy < this.rows; cy++) {
+          const gy = (cy + 0.5) * CELL
+          if (gy <= gap.from || gy >= gap.to) continue
+          const a = cy * this.cols + cxA
+          const b = cy * this.cols + cxB
+          if (grid[a] === 0 && grid[b] === 0) pairs.push([a, b])
+        }
+      }
+      return pairs
+    })
+  }
+
+  /** 使用與 A* 相同的 8 方向（不可切角）規則進行 BFS，回傳所有可達細胞標記。 */
+  private bfsReachable(grid: Uint8Array, startIdx: number): Uint8Array {
+    const n = this.cols * this.rows
+    const visited = new Uint8Array(n)
+    if (startIdx < 0 || startIdx >= n || grid[startIdx] !== 0) return visited
+
+    const queue = new Int32Array(n)
+    let head = 0
+    let tail = 0
+    visited[startIdx] = 1
+    queue[tail++] = startIdx
+
+    while (head < tail) {
+      const cur = queue[head++]
+      const cx = cur % this.cols
+      const cy = Math.floor(cur / this.cols)
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue
+          const nx = cx + dx
+          const ny = cy + dy
+          if (nx < 0 || ny < 0 || nx >= this.cols || ny >= this.rows) continue
+          const ni = ny * this.cols + nx
+          if (grid[ni] !== 0 || visited[ni]) continue
+          // 對角移動時，兩個相鄰正交方向皆須暢通，避免角色切角穿牆
+          if (dx !== 0 && dy !== 0 && (grid[cy * this.cols + nx] !== 0 || grid[ny * this.cols + cx] !== 0)) continue
+          visited[ni] = 1
+          queue[tail++] = ni
+        }
+      }
+    }
+    return visited
+  }
+
+  /**
+   * 透過 BFS 檢查候選障礙物配置是否會堵死門洞或辦公桌座位。
+   * 傳入 `baseSolids` 可自動對齊基準辦公室原本暢通的門洞與座位。
+   */
+  validateConnectivity(solids: Footprint[], baseSolids?: Footprint[], radius = this.radius): ConnectivityResult {
+    const n = this.cols * this.rows
+    const candGrid = new Uint8Array(n)
+    this.rasterize(solids, radius, candGrid)
+
+    const seatIndices = DESKS.map((d) => {
+      const ax = this.cellX(d.seat.gx)
+      const ay = this.cellY(d.seat.gy - 1.0)
+      return ay * this.cols + ax
+    })
+
+    let activeSeats: number[]
+    let activeDoorIndices: number[]
+
+    if (baseSolids) {
+      const baseGrid = new Uint8Array(n)
+      this.rasterize(baseSolids, radius, baseGrid)
+      const baseDoors = this.doorPassages(baseGrid)
+      activeSeats = seatIndices.filter((idx) => baseGrid[idx] === 0)
+      activeDoorIndices = baseDoors.map((pairs, i) => (pairs.length > 0 ? i : -1)).filter((i) => i >= 0)
+    } else {
+      activeSeats = seatIndices
+      activeDoorIndices = getDoorGaps().map((_, i) => i)
+    }
+
+    for (const idx of activeSeats) {
+      if (candGrid[idx] !== 0) return { ok: false, reason: 'seat' }
+    }
+
+    const candDoors = this.doorPassages(candGrid)
+    for (const di of activeDoorIndices) {
+      if (candDoors[di].length === 0) return { ok: false, reason: 'door' }
+    }
+
+    const startIdx = activeSeats[0] ?? -1
+    if (startIdx < 0) return { ok: true }
+
+    const visited = this.bfsReachable(candGrid, startIdx)
+    for (const idx of activeSeats) {
+      if (!visited[idx]) return { ok: false, reason: 'seat' }
+    }
+    for (const di of activeDoorIndices) {
+      const passable = candDoors[di].some(([a, b]) => visited[a] && visited[b])
+      if (!passable) return { ok: false, reason: 'door' }
+    }
+    return { ok: true }
+  }
+
+  /** 簡便版連通性檢查：確保所有門洞與座位皆可互相連通。 */
+  checkConnectivity(solids: Footprint[], baseSolids?: Footprint[], radius = this.radius): boolean {
+    return this.validateConnectivity(solids, baseSolids, radius).ok
   }
 
   cellX(gx: number): number {

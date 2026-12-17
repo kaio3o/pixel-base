@@ -2420,6 +2420,211 @@
       #restoreHidden[hidden] {
         display: none;
       }
+      /* --- 編輯模式 UI（頂部控制列與底部家具選單） --- */
+      #view.editing {
+        cursor: crosshair;
+      }
+      #view.editing.can-grab {
+        cursor: grab;
+      }
+      #view.editing.grabbing {
+        cursor: grabbing;
+      }
+      #tools #editToggle.on {
+        color: var(--pb-accent);
+        background: rgba(240, 179, 90, 0.14);
+        border-color: rgba(240, 179, 90, 0.45);
+      }
+      #editBanner {
+        position: absolute;
+        top: 8px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 42;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        max-width: calc(100% - 16px);
+        padding: 6px 10px;
+        background: rgba(13, 16, 24, 0.92);
+        border: 1px solid rgba(240, 179, 90, 0.5);
+        border-radius: 8px;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+        user-select: none;
+      }
+      #editBanner[hidden],
+      #furnitureBar[hidden] {
+        display: none;
+      }
+      .edit-badge {
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: rgba(240, 179, 90, 0.18);
+        border: 1px solid rgba(240, 179, 90, 0.45);
+        color: var(--pb-accent);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        white-space: nowrap;
+      }
+      .edit-hint {
+        color: var(--pb-dim);
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .edit-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        margin-left: auto;
+      }
+      .edit-btn {
+        height: 24px;
+        padding: 0 8px;
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.07);
+        border: 1px solid var(--pb-line);
+        border-radius: 5px;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .edit-btn:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.16);
+      }
+      .edit-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      .edit-btn.is-danger {
+        color: #ff9f9f;
+        border-color: rgba(239, 68, 68, 0.45);
+      }
+      .edit-btn.is-danger:hover:not(:disabled) {
+        background: rgba(239, 68, 68, 0.18);
+      }
+      .edit-btn.is-primary {
+        color: #141821;
+        background: var(--pb-accent);
+        border-color: var(--pb-accent);
+      }
+      .edit-btn.is-primary:hover:not(:disabled) {
+        filter: brightness(1.08);
+      }
+      #furnitureBar {
+        position: absolute;
+        bottom: 46px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 42;
+        width: min(740px, calc(100% - 16px));
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        background: rgba(13, 16, 24, 0.92);
+        border: 1px solid var(--pb-line);
+        border-radius: 10px;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+        user-select: none;
+      }
+      .furn-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .furn-tabs {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .furn-tab {
+        height: 22px;
+        padding: 0 9px;
+        color: var(--pb-dim);
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid transparent;
+        border-radius: 999px;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .furn-tab:hover {
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.1);
+      }
+      .furn-tab.is-active {
+        color: var(--pb-accent);
+        background: rgba(240, 179, 90, 0.15);
+        border-color: rgba(240, 179, 90, 0.45);
+      }
+      .furn-meta {
+        color: var(--pb-dim);
+        font-size: 11px;
+      }
+      .furn-list {
+        display: flex;
+        align-items: stretch;
+        gap: 6px;
+        overflow-x: auto;
+        padding-bottom: 2px;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+      }
+      .furn-item {
+        flex: none;
+        width: 82px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+        padding: 6px 5px;
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--pb-line);
+        border-radius: 7px;
+        font: inherit;
+        cursor: pointer;
+        transition: background-color 0.12s, border-color 0.12s, transform 0.12s;
+      }
+      .furn-item:hover {
+        background: rgba(255, 255, 255, 0.11);
+        border-color: rgba(255, 255, 255, 0.28);
+        transform: translateY(-1px);
+      }
+      .furn-item.is-selected {
+        background: rgba(240, 179, 90, 0.16);
+        border-color: var(--pb-accent);
+        box-shadow: 0 0 0 1px rgba(240, 179, 90, 0.35);
+      }
+      .furn-thumb {
+        width: 48px;
+        height: 40px;
+        image-rendering: pixelated;
+      }
+      .furn-name {
+        width: 100%;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        text-align: center;
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .furn-size {
+        color: var(--pb-dim);
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+      }
     </style>
   </head>
   <body>
@@ -2487,7 +2692,25 @@
           <ul id="actList"></ul>
         </div>
       </section>
+      <div id="editBanner" role="region" aria-label="辦公室編輯模式" hidden>
+        <span class="edit-badge">✎ 編輯模式</span>
+        <span id="editHint" class="edit-hint">點選下方家具放置，或拖曳已擺放家具 · R 旋轉 · Del 刪除 · Esc 取消</span>
+        <div class="edit-actions">
+          <button id="editRotate" type="button" class="edit-btn" title="順時針旋轉 90 度 (R)" disabled>↻ 旋轉 (R)</button>
+          <button id="editDelete" type="button" class="edit-btn is-danger" title="刪除選取家具 (Delete / Backspace)" disabled>🗑 刪除</button>
+          <button id="editClear" type="button" class="edit-btn is-danger" title="清除所有自訂擺放的家具">清空</button>
+          <button id="editDone" type="button" class="edit-btn is-primary" title="結束編輯模式 (Esc)">完成</button>
+        </div>
+      </div>
+      <div id="furnitureBar" role="region" aria-label="家具選單" hidden>
+        <div class="furn-head">
+          <div id="furnitureTabs" class="furn-tabs" role="tablist"></div>
+          <span id="furnitureCount" class="furn-meta"></span>
+        </div>
+        <div id="furnitureList" class="furn-list"></div>
+      </div>
       <div id="tools" class="chip" role="toolbar" aria-label="Camera">
+        <button id="editToggle" title="編輯辦公室家具佈置">佈置</button>
         <button id="openBoard" title="開啟全畫面任務白板">白板</button>
         <button id="openLogs" title="查看終端機與派工錯誤紀錄">紀錄<span id="logBadge" class="log-badge" hidden>0</span></button>
         <span class="sep"></span>

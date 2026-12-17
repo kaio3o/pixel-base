@@ -4,8 +4,49 @@
 import { rng } from './gfx'
 import { LOOKS } from './character'
 import type { BubbleKind, Mood, Pose, VisualStatus } from './character'
-import type { DeskSlot } from './rooms'
+import { DESKS, onDesksChange } from './rooms'
+import type { DeskSlot, Rotation } from './rooms'
 import type { NavGrid, Pos } from './nav'
+
+/** 依桌子旋轉方向計算入座切入點的位移（預設在座位 -y 側 1 格）。 */
+function seatApproachOffset(rotation: Rotation = 0): Pos {
+  switch (rotation) {
+    case 1:
+      return { gx: 1.0, gy: 0 }
+    case 2:
+      return { gx: 0, gy: 1.0 }
+    case 3:
+      return { gx: -1.0, gy: 0 }
+    default:
+      return { gx: 0, gy: -1.0 }
+  }
+}
+
+function seatFacing(rotation: Rotation = 0): { view: 'front' | 'back'; flip: boolean } {
+  switch (rotation) {
+    case 1:
+      return { view: 'back', flip: true }
+    case 2:
+      return { view: 'back', flip: false }
+    case 3:
+      return { view: 'front', flip: false }
+    default:
+      return { view: 'front', flip: true }
+  }
+}
+
+function riseFacing(rotation: Rotation = 0): { view: 'front' | 'back'; flip: boolean } {
+  switch (rotation) {
+    case 1:
+      return { view: 'front', flip: false }
+    case 2:
+      return { view: 'front', flip: true }
+    case 3:
+      return { view: 'back', flip: true }
+    default:
+      return { view: 'back', flip: false }
+  }
+}
 
 export const WHITEBOARD_SPOT: Pos = { gx: 15.75, gy: 0.75 }
 
@@ -84,14 +125,21 @@ export class Character {
   constructor(
     public info: AgentInfo,
     public lookId: number,
-    readonly desk: DeskSlot
+    public desk: DeskSlot
   ) {
     this.t = Math.random() * 10 // desynchronise idle animations
   }
 
   /** Depth key just after the chair, used while sitting down / seated / getting up. */
   get seatKey(): number {
-    return this.desk.gx + this.desk.gy + 1.7 + 0.005
+    const rot = this.desk.rotation ?? 0
+    if (rot === 0) return this.desk.gx + this.desk.gy + 1.7 + 0.005
+    const base = this.desk.seat.gx + this.desk.seat.gy + 0.8 + 0.005
+    if (rot === 2) {
+      const deskKey = this.desk.gx + (this.desk.w ?? 2) + this.desk.gy + (this.desk.d ?? 1)
+      return Math.max(base, deskKey + 0.005)
+    }
+    return base
   }
 
   get seated(): boolean {
@@ -127,22 +175,104 @@ export class Character {
 export class Sim {
   readonly chars = new Map<string, Character>()
   private readonly spotOwner: Array<string | null>
-  private readonly spots: Pos[]
+  private spots: Pos[]
+  private readonly rawHangouts: Pos[]
   private readonly rand: () => number
+  private unsubDesks: (() => void) | null = null
 
   constructor(
-    private readonly nav: NavGrid,
-    private readonly desks: DeskSlot[],
+    private nav: NavGrid,
+    private desks: DeskSlot[],
     hangouts: Pos[],
     seed = 7
   ) {
     this.rand = rng(seed)
+    this.rawHangouts = hangouts.map((h) => ({ ...h }))
     this.spots = hangouts.map((h) => nav.nearestFree(h.gx, h.gy) ?? h)
     this.spotOwner = this.spots.map(() => null)
+    if (desks === DESKS) {
+      this.unsubDesks = onDesksChange(() => this.syncDesks())
+    }
+  }
+
+  dispose(): void {
+    this.unsubDesks?.()
+    this.unsubDesks = null
   }
 
   get deskCount(): number {
     return this.desks.length
+  }
+
+  /** 更新尋路網格，並重新對齊閒置點與受阻的行走路徑。 */
+  setNav(nav: NavGrid): void {
+    this.nav = nav
+    this.spots = this.rawHangouts.map((h) => nav.nearestFree(h.gx, h.gy) ?? h)
+    for (const ch of this.chars.values()) {
+      if (ch.mode !== 'walking') continue
+      if (ch.target === 'desk') this.goToDesk(ch)
+      else if (ch.target === 'board') this.walkToWhiteboard(ch)
+      else if (ch.target === 'spot') this.goToSpot(ch)
+    }
+  }
+
+  /** 原地更新既有 DESKS 陣列後，同步所有角色的桌位與人數上限。 */
+  syncDesks(): void {
+    this.setDesks(this.desks)
+  }
+
+  /** 更新可用桌位清單：保留既有桌位並對齊移動/旋轉後的座位，移除超出上限且無桌可坐的角色。 */
+  setDesks(desks: DeskSlot[]): void {
+    if (desks !== this.desks) {
+      this.dispose()
+      this.desks = desks
+      if (desks === DESKS) {
+        this.unsubDesks = onDesksChange(() => this.syncDesks())
+      }
+    }
+    const byId = new Map(desks.map((d) => [d.id, d]))
+    const claimed = new Set<string>()
+    const displaced: Character[] = []
+
+    for (const ch of this.chars.values()) {
+      const next = byId.get(ch.desk.id)
+      if (next && !claimed.has(next.id)) {
+        claimed.add(next.id)
+        this.rebindDesk(ch, next)
+      } else {
+        displaced.push(ch)
+      }
+    }
+
+    const free = desks.filter((d) => !claimed.has(d.id))
+    let fi = 0
+    for (const ch of displaced) {
+      const fallback = free[fi++]
+      if (!fallback) {
+        this.remove(ch.info.id)
+        continue
+      }
+      ch.info = { ...ch.info, deskId: fallback.id }
+      this.rebindDesk(ch, fallback)
+    }
+  }
+
+  private rebindDesk(ch: Character, next: DeskSlot): void {
+    const prev = ch.desk
+    ch.desk = next
+    const moved =
+      prev.seat.gx !== next.seat.gx || prev.seat.gy !== next.seat.gy || (prev.rotation ?? 0) !== (next.rotation ?? 0)
+    if (!moved) return
+    if (ch.mode === 'seated') {
+      this.seat(ch)
+    } else if (ch.mode === 'sitting') {
+      ch.to = next.seat
+      const facing = seatFacing(next.rotation)
+      ch.view = facing.view
+      ch.flip = facing.flip
+    } else if (ch.mode === 'walking' && ch.target === 'desk') {
+      this.goToDesk(ch)
+    }
   }
 
   /** Add or update an agent. New agents appear instantly where their status says they should be. */
@@ -150,6 +280,10 @@ export class Sim {
     const existing = this.chars.get(info.id)
     if (existing) {
       existing.info = info
+      if (existing.desk.id !== info.deskId) {
+        const nextDesk = this.desks.find((d) => d.id === info.deskId)
+        if (nextDesk) this.rebindDesk(existing, nextDesk)
+      }
       return existing
     }
     const desk = this.desks.find((d) => d.id === info.deskId)
@@ -162,7 +296,7 @@ export class Sim {
       this.seat(ch)
     } else {
       const spot = this.pickSpot(ch)
-      const p = spot >= 0 ? this.spots[spot] : (this.nav.nearestFree(desk.seat.gx, desk.seat.gy - 1) ?? desk.seat)
+      const p = spot >= 0 ? this.spots[spot] : this.approachFor(desk)
       ch.gx = p.gx
       ch.gy = p.gy
       ch.mode = 'standing'
@@ -344,16 +478,22 @@ export class Sim {
   }
 
   private seat(ch: Character): void {
+    const facing = seatFacing(ch.desk.rotation)
     ch.gx = ch.desk.seat.gx
     ch.gy = ch.desk.seat.gy
     ch.mode = 'seated'
-    ch.view = 'front'
-    ch.flip = true
+    ch.view = facing.view
+    ch.flip = facing.flip
     ch.target = null
   }
 
+  private approachFor(desk: DeskSlot): Pos {
+    const off = seatApproachOffset(desk.rotation)
+    return this.nav.nearestFree(desk.seat.gx + off.gx, desk.seat.gy + off.gy) ?? desk.seat
+  }
+
   private approach(ch: Character): Pos {
-    return this.nav.nearestFree(ch.desk.seat.gx, ch.desk.seat.gy - 1.0) ?? ch.desk.seat
+    return this.approachFor(ch.desk)
   }
 
   private goToDesk(ch: Character): void {
@@ -401,12 +541,13 @@ export class Sim {
     for (const o of this.chars.values()) {
       if (o !== ch && !o.seated && Math.hypot(o.gx - exit.gx, o.gy - exit.gy) < 0.8) return
     }
+    const facing = riseFacing(ch.desk.rotation)
     ch.from = { gx: ch.gx, gy: ch.gy }
     ch.to = exit
     ch.moveT = 0
     ch.mode = 'rising'
-    ch.view = 'back'
-    ch.flip = false
+    ch.view = facing.view
+    ch.flip = facing.flip
   }
 
   private arrive(ch: Character): void {
@@ -415,12 +556,13 @@ export class Sim {
       return
     }
     if (ch.target === 'desk') {
+      const facing = seatFacing(ch.desk.rotation)
       ch.from = { gx: ch.gx, gy: ch.gy }
       ch.to = ch.desk.seat
       ch.moveT = 0
       ch.mode = 'sitting'
-      ch.view = 'front'
-      ch.flip = true
+      ch.view = facing.view
+      ch.flip = facing.flip
     } else {
       ch.mode = 'standing'
       ch.idleT = 6 + this.rand() * 8

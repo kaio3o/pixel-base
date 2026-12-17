@@ -1,11 +1,11 @@
-// Builds the isometric office.
+// 建置等距視角辦公室場景。
 //
-// Layers (all in "bitmap" coordinates = office pixel coordinates minus the bounds origin):
-//   base   - floor, walls, wall decor, floor shadows. Rendered once.
-//   props  - every piece of furniture as its own cached sprite plus its footprint, so characters
-//            can be depth-sorted between them every frame without re-rasterising furniture.
-//   solids - footprints of everything a character cannot walk through (feeds the nav grid).
+// 圖層（皆為 bitmap 座標 = 辦公室像素座標減去邊界原點）：
+//   base   - 地板、外牆、牆面裝飾、地板陰影，只繪製一次。
+//   props  - 每件家具與隔間牆的快取精靈圖與佔地矩形，供角色每幀深度排序穿插。
+//   solids - 不可通行的佔地矩形清單（排除 walkable 家具，提供給尋路網格）。
 
+import type { BoxPart, FurnitureDef } from './catalog'
 import {
   TILE_W,
   TILE_H,
@@ -19,8 +19,21 @@ import {
   dot,
   rng
 } from './gfx'
-import { DESKS, DOORS, GRID_H, GRID_W, PARTITION_H, ROOMS, WALL_H, roomAt } from './rooms'
-import type { DeskSlot } from './rooms'
+import type { BoxColors } from './gfx'
+import type { OfficeLayout, PlacedFurniture } from './layout'
+import {
+  BUILTIN_CATALOG,
+  DOORS,
+  PARTITION_H,
+  ROOMS,
+  WALL_H,
+  resolveDefaultLayout,
+  resolveFurniture,
+  roomAt,
+  rotateBoxBy,
+  rotatedFootprint
+} from './rooms'
+import type { FurnitureCatalog, Rotation } from './rooms'
 
 export interface Footprint {
   gx: number
@@ -33,7 +46,7 @@ export interface Prop {
   key: number
   rect: Footprint
   sprite: HTMLCanvasElement
-  /** Where the sprite goes in the office bitmap. */
+  /** 精靈圖在辦公室 bitmap 中的左上角位置。 */
   sx: number
   sy: number
 }
@@ -41,7 +54,7 @@ export interface Prop {
 export interface Office {
   width: number
   height: number
-  /** Office pixel coordinates of the bitmap's top-left corner. */
+  /** bitmap 左上角對應的辦公室像素座標。 */
   minX: number
   minY: number
   base: HTMLCanvasElement
@@ -52,8 +65,10 @@ export interface Office {
 interface Drawable {
   key: number
   rect: Footprint
-  /** Tallest point of the prop in pixels (used to size its cached sprite). */
+  /** 物件最高點（像素），用來決定快取精靈圖高度。 */
   h: number
+  /** 是否阻擋角色行走。 */
+  solid: boolean
   draw: (ctx: CanvasRenderingContext2D) => void
 }
 
@@ -61,199 +76,261 @@ class Collector {
   drawables: Drawable[] = []
   shadows: Footprint[] = []
 
-  add(rect: Footprint, h: number, draw: (ctx: CanvasRenderingContext2D) => void, gz = 0): void {
-    this.drawables.push({ key: rect.gx + rect.w + rect.gy + rect.d + gz * 0.01, rect, h, draw })
+  add(rect: Footprint, h: number, draw: (ctx: CanvasRenderingContext2D) => void, gz = 0, solid = true): void {
+    this.drawables.push({ key: rect.gx + rect.w + rect.gy + rect.d + gz * 0.01, rect, h, solid, draw })
   }
 }
 
-// --- props ---------------------------------------------------------------------------------
+// --- 家具渲染（由 FurnitureDef.boxes[] + rotateBox 驅動） ------------------------------------
 
-function box(c: Collector, gx: number, gy: number, gz: number, w: number, d: number, h: number, color: string, shadow = false): void {
-  const cols = palette(color)
-  c.add({ gx, gy, w, d }, gz + h, (ctx) => drawBox(ctx, gx, gy, gz, w, d, h, cols), gz)
-  if (shadow) c.shadows.push({ gx, gy, w, d })
+const paletteCache = new Map<string, BoxColors>()
+function cachedPalette(color: string): BoxColors {
+  let cols = paletteCache.get(color)
+  if (!cols) {
+    cols = palette(color)
+    paletteCache.set(color, cols)
+  }
+  return cols
 }
 
-/** Desk with the monitor on the left half; the occupant sits behind the right half. */
-function desk(c: Collector, gx: number, gy: number): void {
-  c.shadows.push({ gx: gx - 0.05, gy: gy - 0.05, w: 2.15, d: 1.15 })
-  c.add({ gx, gy, w: 2, d: 1 }, 18, (ctx) => {
-    const wood = palette('#8a5f3a')
-    const top = palette('#d0a36b')
-    const dark = palette('#2b2f3a')
-    drawBox(ctx, gx + 0.2, gy + 0.05, 2.5, 1.6, 0.1, 4.5, wood) // modesty panel
-    drawBox(ctx, gx + 0.05, gy + 0.05, 0, 0.2, 0.9, 7, wood) // left leg panel
-    drawBox(ctx, gx + 1.75, gy + 0.05, 0, 0.2, 0.9, 7, wood) // right leg panel
-    drawBox(ctx, gx, gy, 7, 2, 1, 2, top) // desk top
-    drawBox(ctx, gx + 0.5, gy + 0.4, 9, 0.35, 0.3, 1, dark) // monitor stand
-    drawBox(ctx, gx + 0.15, gy + 0.35, 10, 1.0, 0.14, 7, dark) // monitor bezel
-    const sy = gy + 0.35 + 0.14
-    fillWallY(ctx, sy, gx + 0.21, gx + 1.09, 10.9, 16.2, '#3fb2dc')
-    fillWallY(ctx, sy, gx + 0.21, gx + 1.09, 14.2, 16.2, '#62cbed')
-    fillWallY(ctx, sy, gx + 0.3, gx + 0.8, 13.4, 14.0, '#c8f1fd')
-    fillWallY(ctx, sy, gx + 0.3, gx + 0.6, 12.2, 12.8, '#c8f1fd')
-    fillWallY(ctx, sy, gx + 0.3, gx + 0.9, 11.2, 11.8, '#c8f1fd')
-    drawBox(ctx, gx + 0.3, gy + 0.68, 9, 0.8, 0.22, 0.6, palette('#e6e9f0')) // keyboard
-    drawBox(ctx, gx + 1.15, gy + 0.7, 9, 0.16, 0.16, 0.7, palette('#e6e9f0')) // mouse
-    drawBox(ctx, gx + 1.65, gy + 0.55, 9, 0.2, 0.2, 1.6, palette('#e8eef5')) // mug
-    drawBox(ctx, gx + 1.25, gy + 0.2, 9, 0.4, 0.32, 0.5, palette('#f4f6fa')) // notebook
-  })
-}
+const ISO_EPS = 1e-6
 
-function chair(c: Collector, gx: number, gy: number, color: string, face: 'down' | 'up' = 'down'): void {
-  c.shadows.push({ gx: gx + 0.05, gy: gy + 0.05, w: 0.8, d: 0.8 })
-  c.add({ gx, gy, w: 0.8, d: 0.8 }, 15.2, (ctx) => {
-    const col = palette(color)
-    const dark = palette('#2b2f3a')
-    if (face === 'down') drawBox(ctx, gx, gy - 0.02, 6, 0.8, 0.14, 9, col)
-    drawBox(ctx, gx + 0.3, gy + 0.3, 0, 0.2, 0.2, 5, dark)
-    drawBox(ctx, gx, gy, 5, 0.8, 0.8, 1.6, col)
-    if (face === 'up') drawBox(ctx, gx, gy + 0.68, 6, 0.8, 0.14, 9, col)
-  })
-}
-
-function plant(c: Collector, gx: number, gy: number): void {
-  c.shadows.push({ gx, gy, w: 0.7, d: 0.7 })
-  c.add({ gx: gx - 0.12, gy: gy - 0.12, w: 0.84, d: 0.84 }, 19, (ctx) => {
-    drawBox(ctx, gx, gy, 0, 0.6, 0.6, 4.5, palette('#b5654a'))
-    drawBox(ctx, gx + 0.05, gy + 0.05, 4.5, 0.5, 0.5, 5, palette('#3f9a4f'))
-    drawBox(ctx, gx - 0.12, gy - 0.12, 8.5, 0.84, 0.84, 6, palette('#4fb35e'))
-    drawBox(ctx, gx + 0.04, gy + 0.04, 14.5, 0.52, 0.52, 4, palette('#6bd07a'))
-  })
-}
-
-function bookshelf(c: Collector, gx: number, gy: number, d: number): void {
-  c.shadows.push({ gx, gy, w: 0.9, d })
-  c.add({ gx, gy, w: 0.8, d }, 32, (ctx) => {
-    drawBox(ctx, gx, gy, 0, 0.8, d, 32, palette('#7a5230'))
-    const X = gx + 0.8
-    const rand = rng(Math.floor(gy * 10) + 7)
-    const colors = ['#d9534f', '#f0ad4e', '#5cb85c', '#5bc0de', '#9b6bd3', '#e8e2d6', '#3d6fb4']
-    for (let s = 0; s < 3; s++) {
-      const z0 = 2.5 + s * 9.5
-      fillWallX(ctx, X, gy + 0.1, gy + d - 0.1, z0, z0 + 8.5, '#45301f')
-      let p = gy + 0.14
-      while (p < gy + d - 0.3) {
-        const bw = 0.09 + rand() * 0.1
-        const bh = 5 + rand() * 3
-        fillWallX(ctx, X, p, p + bw, z0 + 0.4, z0 + 0.4 + bh, colors[Math.floor(rand() * colors.length)])
-        p += bw + 0.02
+/** 等距畫家演算法排序：當家具旋轉後確保遠處方塊先於近處方塊繪製。 */
+function sortBoxesIso(boxes: readonly BoxPart[]): BoxPart[] {
+  const n = boxes.length
+  if (n <= 1) return [...boxes]
+  const indeg = new Int32Array(n)
+  const adj: number[][] = Array.from({ length: n }, () => [])
+  for (let i = 0; i < n; i++) {
+    const a = boxes[i]
+    for (let j = i + 1; j < n; j++) {
+      const b = boxes[j]
+      const aFront = a.x >= b.x + b.w - ISO_EPS || a.y >= b.y + b.d - ISO_EPS || a.z >= b.z + b.h - ISO_EPS
+      const bFront = b.x >= a.x + a.w - ISO_EPS || b.y >= a.y + a.d - ISO_EPS || b.z >= a.z + a.h - ISO_EPS
+      if (bFront && !aFront) {
+        adj[i].push(j)
+        indeg[j]++
+      } else if (aFront && !bFront) {
+        adj[j].push(i)
+        indeg[i]++
       }
     }
-  })
-}
+  }
+  const keyOf = (i: number): number => boxes[i].x + boxes[i].w + boxes[i].y + boxes[i].d
+  const cmp = (i: number, j: number): number => keyOf(i) - keyOf(j) || boxes[i].z - boxes[j].z || i - j
+  const ready: number[] = []
+  for (let i = 0; i < n; i++) if (indeg[i] === 0) ready.push(i)
+  ready.sort(cmp)
 
-function rack(c: Collector, gx: number, gy: number): void {
-  c.shadows.push({ gx, gy, w: 1, d: 1.1 })
-  c.add({ gx, gy, w: 0.9, d: 1.1 }, 36, (ctx) => {
-    drawBox(ctx, gx, gy, 0, 0.9, 1.1, 36, palette('#313744'))
-    const X = gx + 0.9
-    const rand = rng(Math.floor(gy * 17) + 3)
-    const leds = ['#6df08a', '#6df08a', '#ffc857', '#ff6b6b']
-    for (let i = 0; i < 6; i++) {
-      const z0 = 3 + i * 5.3
-      fillWallX(ctx, X, gy + 0.1, gy + 1.0, z0, z0 + 4.2, '#171a22')
-      fillWallX(ctx, X, gy + 0.45, gy + 0.95, z0 + 1.6, z0 + 2.4, '#3d4557')
-      for (let k = 0; k < 3; k++) dot(ctx, project(X, gy + 0.18 + k * 0.1, z0 + 2.6), leds[Math.floor(rand() * leds.length)])
+  const out: BoxPart[] = []
+  const emitted = new Uint8Array(n)
+  while (ready.length > 0) {
+    const cur = ready.shift() as number
+    emitted[cur] = 1
+    out.push(boxes[cur])
+    for (const next of adj[cur]) {
+      indeg[next]--
+      if (indeg[next] === 0) {
+        ready.push(next)
+        ready.sort(cmp)
+      }
     }
-  })
+  }
+  // 若存在重疊造成的環，依深度鍵補齊剩餘方塊
+  if (out.length < n) {
+    const rest: number[] = []
+    for (let i = 0; i < n; i++) if (!emitted[i]) rest.push(i)
+    rest.sort(cmp)
+    for (const i of rest) out.push(boxes[i])
+  }
+  return out
 }
 
-function sofa(c: Collector, gx: number, gy: number, w: number, color: string): void {
-  c.shadows.push({ gx, gy, w, d: 1.2 })
-  c.add({ gx, gy, w, d: 1.15 }, 13, (ctx) => {
-    drawBox(ctx, gx, gy, 0, w, 0.35, 13, palette(color))
-    drawBox(ctx, gx + 0.3, gy + 0.35, 0, w - 0.6, 0.8, 6, palette(color))
-    drawBox(ctx, gx, gy + 0.35, 0, 0.3, 0.8, 9, palette(color))
-    drawBox(ctx, gx + w - 0.3, gy + 0.35, 0, 0.3, 0.8, 9, palette(color))
-  })
+interface ShadowSpec {
+  dx: number
+  dy: number
+  w: number
+  d: number
 }
 
-function poolTable(c: Collector, gx: number, gy: number): void {
-  const w = 3.2
-  const d = 1.8
-  c.shadows.push({ gx, gy, w: w + 0.1, d: d + 0.1 })
-  c.add({ gx, gy, w, d }, 8, (ctx) => {
-    drawBox(ctx, gx + 0.15, gy + 0.15, 0, w - 0.3, d - 0.3, 5, palette('#3f2a1a'))
-    drawBox(ctx, gx, gy, 5, w, d, 2.5, palette('#6a4429'))
-    fillFloorRect(ctx, gx + 0.22, gy + 0.22, w - 0.44, d - 0.44, '#2f9a62', 7.5)
-    const balls = ['#ffffff', '#ffd23f', '#e63946', '#1d6fe0', '#222222']
-    for (let i = 0; i < 5; i++) dot(ctx, project(gx + 2 + (i % 3) * 0.16, gy + 0.7 + Math.floor(i / 3) * 0.3, 7.5), balls[i], 2)
-  })
+/** 內建家具的微調陰影偏移（維持與既有預設畫面一致）。 */
+const BUILTIN_SHADOWS: Record<string, ShadowSpec> = {
+  desk: { dx: -0.05, dy: -0.05, w: 2.15, d: 1.15 },
+  'desk-console': { dx: -0.05, dy: -0.05, w: 2.15, d: 1.15 },
+  plant: { dx: 0.12, dy: 0.12, w: 0.7, d: 0.7 },
+  bookshelf: { dx: 0, dy: 0, w: 0.9, d: 2.2 },
+  rack: { dx: 0, dy: 0, w: 1, d: 1.1 },
+  'sofa-wide': { dx: 0, dy: 0, w: 3.2, d: 1.2 },
+  'sofa-single': { dx: 0, dy: 0, w: 1.5, d: 1.2 },
+  'pool-table': { dx: 0, dy: 0, w: 3.3, d: 1.9 },
+  'meeting-table': { dx: 0, dy: 0, w: 5.1, d: 2.3 },
+  'table-square': { dx: 0, dy: 0, w: 1.7, d: 1.7 },
+  counter: { dx: 0, dy: 0, w: 1.4, d: 1 },
+  fridge: { dx: 0, dy: 0, w: 1, d: 1 }
 }
 
-function meetingTable(c: Collector, gx: number, gy: number): void {
-  const w = 5
-  const d = 2.2
-  c.shadows.push({ gx, gy, w: w + 0.1, d: d + 0.1 })
-  c.add({ gx, gy, w, d }, 13, (ctx) => {
-    const leg = palette('#4a4f5c')
-    drawBox(ctx, gx + 0.4, gy + 0.5, 0, 0.4, 1.2, 6, leg)
-    drawBox(ctx, gx + w - 0.8, gy + 0.5, 0, 0.4, 1.2, 6, leg)
-    drawBox(ctx, gx, gy, 6, w, d, 2, palette('#ece6d9'))
-    for (const x of [0.8, 2.3, 3.8]) {
-      drawBox(ctx, gx + x, gy + 0.55, 8, 0.7, 0.5, 0.5, palette('#aab2c2'))
-      drawBox(ctx, gx + x, gy + 0.5, 8.5, 0.7, 0.06, 3.2, palette('#2b2f3a'))
-      fillWallY(ctx, gy + 0.56, gx + x + 0.06, gx + x + 0.64, 8.9, 11.2, '#4fb8e0')
+/** 內建家具的精靈圖高度覆寫（維持既有快取尺寸與原點）。 */
+const BUILTIN_HEIGHTS: Record<string, number> = {
+  desk: 18,
+  'desk-console': 18,
+  plant: 19,
+  'pool-table': 8,
+  'meeting-table': 13,
+  counter: 20
+}
+
+type DetailDrawer = (ctx: CanvasRenderingContext2D, gx: number, gy: number, def: FurnitureDef) => void
+interface DetailEntry {
+  /** 指定於第幾個 box 繪製後插入細節；未指定時於所有 boxes 繪製完後疊加。 */
+  after?: number
+  draw: DetailDrawer
+}
+
+/** 內建家具的表面 2D 細節（螢幕畫面、書本、LED、球檯呢絨等），於未旋轉時疊加。 */
+const BUILTIN_DETAILS: Record<string, DetailEntry> = {
+  desk: { draw: drawDeskScreen },
+  'desk-console': { draw: drawDeskScreen },
+  bookshelf: {
+    draw(ctx, gx, gy, def) {
+      const X = gx + def.w
+      const rand = rng(Math.floor(gy * 10) + 7)
+      const colors = ['#d9534f', '#f0ad4e', '#5cb85c', '#5bc0de', '#9b6bd3', '#e8e2d6', '#3d6fb4']
+      for (let s = 0; s < 3; s++) {
+        const z0 = 2.5 + s * 9.5
+        fillWallX(ctx, X, gy + 0.1, gy + def.d - 0.1, z0, z0 + 8.5, '#45301f')
+        let p = gy + 0.14
+        while (p < gy + def.d - 0.3) {
+          const bw = 0.09 + rand() * 0.1
+          const bh = 5 + rand() * 3
+          fillWallX(ctx, X, p, p + bw, z0 + 0.4, z0 + 0.4 + bh, colors[Math.floor(rand() * colors.length)])
+          p += bw + 0.02
+        }
+      }
     }
-    drawBox(ctx, gx + 2.2, gy + 1.5, 8, 0.5, 0.5, 0.8, palette('#2b2f3a'))
-  })
+  },
+  rack: {
+    draw(ctx, gx, gy) {
+      const X = gx + 0.9
+      const rand = rng(Math.floor(gy * 17) + 3)
+      const leds = ['#6df08a', '#6df08a', '#ffc857', '#ff6b6b']
+      for (let i = 0; i < 6; i++) {
+        const z0 = 3 + i * 5.3
+        fillWallX(ctx, X, gy + 0.1, gy + 1.0, z0, z0 + 4.2, '#171a22')
+        fillWallX(ctx, X, gy + 0.45, gy + 0.95, z0 + 1.6, z0 + 2.4, '#3d4557')
+        for (let k = 0; k < 3; k++) dot(ctx, project(X, gy + 0.18 + k * 0.1, z0 + 2.6), leds[Math.floor(rand() * leds.length)])
+      }
+    }
+  },
+  'pool-table': {
+    draw(ctx, gx, gy, def) {
+      fillFloorRect(ctx, gx + 0.22, gy + 0.22, def.w - 0.44, def.d - 0.44, '#2f9a62', 7.5)
+      const balls = ['#ffffff', '#ffd23f', '#e63946', '#1d6fe0', '#222222']
+      for (let i = 0; i < 5; i++) dot(ctx, project(gx + 2 + (i % 3) * 0.16, gy + 0.7 + Math.floor(i / 3) * 0.3, 7.5), balls[i], 2)
+    }
+  },
+  'meeting-table': {
+    draw(ctx, gx, gy) {
+      for (const x of [0.8, 2.3, 3.8]) {
+        fillWallY(ctx, gy + 0.56, gx + x + 0.06, gx + x + 0.64, 8.9, 11.2, '#4fb8e0')
+      }
+    }
+  },
+  counter: {
+    after: 2,
+    draw(ctx, gx, gy) {
+      fillWallY(ctx, gy + 0.75, gx + 0.3, gx + 0.8, 14.5, 17.5, '#ff7a59')
+    }
+  },
+  fridge: {
+    draw(ctx, gx, gy) {
+      fillWallY(ctx, gy + 0.9, gx + 0.05, gx + 0.85, 21, 22, '#8d94a6')
+      fillWallY(ctx, gy + 0.9, gx + 0.7, gx + 0.78, 24, 31, '#8d94a6')
+      fillWallY(ctx, gy + 0.9, gx + 0.7, gx + 0.78, 9, 18, '#8d94a6')
+    }
+  }
 }
 
-function table(c: Collector, gx: number, gy: number, w: number, d: number, h: number, color: string): void {
-  c.shadows.push({ gx, gy, w: w + 0.1, d: d + 0.1 })
-  c.add({ gx, gy, w, d }, h, (ctx) => {
-    drawBox(ctx, gx + w / 2 - 0.15, gy + d / 2 - 0.15, 0, 0.3, 0.3, h - 1.5, palette('#4a4f5c'))
-    drawBox(ctx, gx, gy, h - 1.5, w, d, 1.5, palette(color))
-  })
+function drawDeskScreen(ctx: CanvasRenderingContext2D, gx: number, gy: number): void {
+  const sy = gy + 0.35 + 0.14
+  fillWallY(ctx, sy, gx + 0.21, gx + 1.09, 10.9, 16.2, '#3fb2dc')
+  fillWallY(ctx, sy, gx + 0.21, gx + 1.09, 14.2, 16.2, '#62cbed')
+  fillWallY(ctx, sy, gx + 0.3, gx + 0.8, 13.4, 14.0, '#c8f1fd')
+  fillWallY(ctx, sy, gx + 0.3, gx + 0.6, 12.2, 12.8, '#c8f1fd')
+  fillWallY(ctx, sy, gx + 0.3, gx + 0.9, 11.2, 11.8, '#c8f1fd')
 }
 
-function stool(c: Collector, gx: number, gy: number, color: string): void {
-  c.shadows.push({ gx, gy, w: 0.55, d: 0.55 })
-  c.add({ gx, gy, w: 0.55, d: 0.55 }, 5.4, (ctx) => {
-    drawBox(ctx, gx + 0.18, gy + 0.18, 0, 0.2, 0.2, 4, palette('#4a4f5c'))
-    drawBox(ctx, gx, gy, 4, 0.55, 0.55, 1.4, palette(color))
-  })
+function shadowFor(placed: PlacedFurniture, def: FurnitureDef, rot: Rotation, size: { w: number; d: number }): Footprint {
+  if (!def.isCustom) {
+    if (def.id.startsWith('chair-')) {
+      return { gx: placed.x + 0.05, gy: placed.y + 0.05, w: 0.8, d: 0.8 }
+    }
+    const spec = BUILTIN_SHADOWS[def.id]
+    if (spec) {
+      if (rot === 0) return { gx: placed.x + spec.dx, gy: placed.y + spec.dy, w: spec.w, d: spec.d }
+      const rotated = rotateBoxBy({ x: spec.dx, y: spec.dy, z: 0, w: spec.w, d: spec.d, h: 0, color: '' }, def.w, def.d, rot)
+      return { gx: placed.x + rotated.x, gy: placed.y + rotated.y, w: rotated.w, d: rotated.d }
+    }
+  }
+  return { gx: placed.x, gy: placed.y, w: size.w, d: size.d }
 }
 
-function counter(c: Collector, gx: number, gy: number, w: number): void {
-  c.shadows.push({ gx, gy, w, d: 1 })
-  c.add({ gx, gy, w, d: 0.9 }, 20, (ctx) => {
-    drawBox(ctx, gx, gy, 0, w, 0.9, 10, palette('#8a93a8'))
-    drawBox(ctx, gx - 0.03, gy - 0.03, 10, w + 0.06, 0.96, 1.2, palette('#e8ebf2'))
-    drawBox(ctx, gx + 0.2, gy + 0.15, 11.2, 0.65, 0.6, 8, palette('#3a3f4c')) // coffee machine
-    fillWallY(ctx, gy + 0.75, gx + 0.3, gx + 0.8, 14.5, 17.5, '#ff7a59')
-    drawBox(ctx, gx + 0.38, gy + 0.3, 11.2, 0.25, 0.25, 2.2, palette('#f4f6fa'))
-    drawBox(ctx, gx + w - 0.55, gy + 0.3, 11.2, 0.3, 0.3, 2, palette('#5bc0de')) // mug jar
-  })
+function heightFor(def: FurnitureDef): number {
+  if (!def.isCustom) {
+    if (def.id.startsWith('chair-')) return 15.2
+    const override = BUILTIN_HEIGHTS[def.id]
+    if (override !== undefined) return override
+  }
+  let maxH = 0
+  for (const b of def.boxes) {
+    const top = b.z + b.h
+    if (top > maxH) maxH = top
+  }
+  return maxH
 }
 
-function fridge(c: Collector, gx: number, gy: number): void {
-  c.shadows.push({ gx, gy, w: 1, d: 1 })
-  c.add({ gx, gy, w: 0.9, d: 0.9 }, 36, (ctx) => {
-    drawBox(ctx, gx, gy, 0, 0.9, 0.9, 36, palette('#d8dee9'))
-    fillWallY(ctx, gy + 0.9, gx + 0.05, gx + 0.85, 21, 22, '#8d94a6')
-    fillWallY(ctx, gy + 0.9, gx + 0.7, gx + 0.78, 24, 31, '#8d94a6')
-    fillWallY(ctx, gy + 0.9, gx + 0.7, gx + 0.78, 9, 18, '#8d94a6')
-  })
+function addFurniture(c: Collector, placed: PlacedFurniture, def: FurnitureDef): void {
+  const rot = placed.rotation
+  const size = rotatedFootprint(def.w, def.d, rot)
+  const solid = !def.walkable
+  if (solid) c.shadows.push(shadowFor(placed, def, rot, size))
+
+  const rotatedBoxes = rot === 0 ? def.boxes : sortBoxesIso(def.boxes.map((b) => rotateBoxBy(b, def.w, def.d, rot)))
+  const detail = !def.isCustom && rot === 0 ? BUILTIN_DETAILS[def.id] : undefined
+  const gx = placed.x
+  const gy = placed.y
+
+  c.add(
+    { gx, gy, w: size.w, d: size.d },
+    heightFor(def),
+    (ctx) => {
+      for (let i = 0; i < rotatedBoxes.length; i++) {
+        const b = rotatedBoxes[i]
+        drawBox(ctx, gx + b.x, gy + b.y, b.z, b.w, b.d, b.h, cachedPalette(b.color))
+        if (detail?.after === i) detail.draw(ctx, gx, gy, def)
+      }
+      if (detail && detail.after === undefined) detail.draw(ctx, gx, gy, def)
+    },
+    0,
+    solid
+  )
 }
 
-// --- walls & partitions ----------------------------------------------------------------------
+// --- 外牆與隔間 ------------------------------------------------------------------------------
 
 const WALL_COLOR = '#d6dae5'
 
-function drawOuterWalls(ctx: CanvasRenderingContext2D): void {
+function drawOuterWalls(ctx: CanvasRenderingContext2D, gridW: number, gridH: number): void {
   const wall = palette(WALL_COLOR)
-  drawBox(ctx, -0.5, 0, 0, 0.5, GRID_H, WALL_H, wall) // left wall (plane gx = 0)
-  drawBox(ctx, -0.5, -0.5, 0, 0.5, 0.5, WALL_H, wall) // corner post
-  drawBox(ctx, 0, -0.5, 0, GRID_W, 0.5, WALL_H, wall) // right wall (plane gy = 0)
+  drawBox(ctx, -0.5, 0, 0, 0.5, gridH, WALL_H, wall) // 左外牆（gx = 0 平面）
+  drawBox(ctx, -0.5, -0.5, 0, 0.5, 0.5, WALL_H, wall) // 轉角柱
+  drawBox(ctx, 0, -0.5, 0, gridW, 0.5, WALL_H, wall) // 右外牆（gy = 0 平面）
 
   for (const r of ROOMS) {
-    if (r.y0 === 0) fillWallY(ctx, 0, r.x0, r.x1, 0, 4, shade(r.accent, 0.55))
-    if (r.x0 === 0) fillWallX(ctx, 0, r.y0, r.y1, 0, 4, shade(r.accent, 0.4))
+    if (r.y0 === 0) fillWallY(ctx, 0, r.x0, Math.min(r.x1, gridW), 0, 4, shade(r.accent, 0.55))
+    if (r.x0 === 0) fillWallX(ctx, 0, r.y0, Math.min(r.y1, gridH), 0, 4, shade(r.accent, 0.4))
   }
-  fillWallY(ctx, 0, 0, GRID_W, 4, 5, '#a9b0c0')
-  fillWallX(ctx, 0, 0, GRID_H, 4, 5, '#7e869a')
+  fillWallY(ctx, 0, 0, gridW, 4, 5, '#a9b0c0')
+  fillWallX(ctx, 0, 0, gridH, 4, 5, '#7e869a')
 }
 
 function windowY(ctx: CanvasRenderingContext2D, a: number, b: number): void {
@@ -311,7 +388,7 @@ function drawWallDecor(ctx: CanvasRenderingContext2D): void {
   windowY(ctx, 18.2, 19.6)
   windowX(ctx, 3.9, 6.1)
   posterX(ctx, 6.6, 7.6, '#6fb9e6')
-  fillWallX(ctx, 0, 8.4, 13.8, 31, 38, '#2a2f3b') // cable duct above the racks
+  fillWallX(ctx, 0, 8.4, 13.8, 31, 38, '#2a2f3b') // 機櫃上方線槽
   for (let i = 0; i < 5; i++) fillWallX(ctx, 0, 8.7 + i * 1.05, 9.3 + i * 1.05, 32.5, 36.5, '#3d4557')
 }
 
@@ -355,58 +432,26 @@ function addPartition(c: Collector, axis: 'x' | 'y', fixed: number, from: number
   }
 }
 
-// --- scene assembly --------------------------------------------------------------------------
-
-const DESK_CHAIRS = ['#e86d5a', '#4f8fe0', '#6bbf6f', '#b07be0', '#f0b35a', '#4cc3c9']
+// --- 場景組裝 --------------------------------------------------------------------------------
 
 export const CHAIR_OFFSET = { gx: 1.0, gy: -0.9 }
 
-function buildProps(c: Collector): void {
-  DESKS.forEach((slot: DeskSlot, i) => {
-    desk(c, slot.gx, slot.gy)
-    chair(c, slot.gx + CHAIR_OFFSET.gx, slot.gy + CHAIR_OFFSET.gy, DESK_CHAIRS[i % DESK_CHAIRS.length])
-  })
-  bookshelf(c, 0.1, 1.0, 2.2)
-  plant(c, 0.45, 3.2)
-  plant(c, 10.0, 0.5)
-  plant(c, 0.4, 7.0)
-
-  meetingTable(c, 13.2, 2.4)
-  for (const gx of [14.0, 15.5, 17.0]) {
-    chair(c, gx, 1.35, '#4f8fe0', 'down')
-    chair(c, gx, 4.75, '#4f8fe0', 'up')
+function buildProps(c: Collector, layout: OfficeLayout, catalog: FurnitureCatalog): void {
+  for (const placed of layout.furniture) {
+    const def = resolveFurniture(catalog, placed.furnitureId)
+    if (!def) continue
+    addFurniture(c, placed, def)
   }
-  plant(c, 18.9, 0.6)
-  plant(c, 11.6, 6.9)
 
-  for (const gy of [9.0, 10.3, 11.6, 12.9]) rack(c, 0.1, gy)
-  desk(c, 3.0, 12.4)
-  chair(c, 4.0, 11.5, '#7be08a')
-
-  sofa(c, 7.2, 8.4, 3.2, '#e0735c')
-  box(c, 8.6, 10.5, 0, 1.4, 0.8, 3.5, '#d9c9a8', true)
-  poolTable(c, 11.6, 10.6)
-  sofa(c, 12.4, 8.4, 1.5, '#4f8fe0')
-  plant(c, 6.4, 13.0)
-  plant(c, 15.2, 13.1)
-
-  fridge(c, 16.3, 8.35)
-  counter(c, 17.35, 8.35, 1.4)
-  table(c, 17.3, 11.0, 1.6, 1.6, 7, '#f0e4c8')
-  stool(c, 16.5, 11.5, '#ff7a59')
-  stool(c, 19.0, 11.4, '#5bc0de')
-  stool(c, 17.9, 12.9, '#f0b35a')
-  plant(c, 19.2, 13.0)
-
-  addPartition(c, 'y', 8, 0, GRID_W, DOORS.gy8)
+  addPartition(c, 'y', 8, 0, layout.w, DOORS.gy8)
   addPartition(c, 'x', 11, 0, 8, DOORS.gx11)
-  addPartition(c, 'x', 6, 8, GRID_H, DOORS.gx6)
-  addPartition(c, 'x', 16, 8, GRID_H, DOORS.gx16)
+  addPartition(c, 'x', 6, 8, layout.d, DOORS.gx6)
+  addPartition(c, 'x', 16, 8, layout.d, DOORS.gx16)
 }
 
-function drawFloor(ctx: CanvasRenderingContext2D): void {
-  for (let gy = 0; gy < GRID_H; gy++) {
-    for (let gx = 0; gx < GRID_W; gx++) {
+function drawFloor(ctx: CanvasRenderingContext2D, gridW: number, gridH: number): void {
+  for (let gy = 0; gy < gridH; gy++) {
+    for (let gx = 0; gx < gridW; gx++) {
       const room = roomAt(gx + 0.5, gy + 0.5)
       fillFloorRect(ctx, gx, gy, 1, 1, (gx + gy) % 2 === 0 ? room.floorA : room.floorB)
     }
@@ -417,7 +462,7 @@ function drawFloor(ctx: CanvasRenderingContext2D): void {
   fillFloorRect(ctx, 12.4, 1.5, 6.6, 4.8, '#3d747c')
   fillFloorRect(ctx, 12.6, 1.7, 6.2, 4.4, '#44818a')
   fillFloorRect(ctx, 2.0, 8.2, 0.35, 5.8, '#2b303d')
-  fillFloorRect(ctx, 3.85, 0.2, 0.7, 7.6, '#c9a171') // runner rug down the dev room aisle
+  fillFloorRect(ctx, 3.85, 0.2, 0.7, 7.6, '#c9a171') // 開發區走道長地毯
   for (const [a, b] of DOORS.gy8) fillFloorRect(ctx, a + 0.1, 7.55, b - a - 0.2, 0.9, 'rgba(255,255,255,0.18)')
 }
 
@@ -435,27 +480,31 @@ function makeCanvas(w: number, h: number): { canvas: HTMLCanvasElement; ctx: Can
   return { canvas, ctx }
 }
 
-export function buildOffice(): Office {
+/** 依 OfficeLayout 與家具型錄建置辦公室底圖、props 精靈快取與 solids 清單。 */
+export function buildOffice(layout?: OfficeLayout, catalog: FurnitureCatalog = BUILTIN_CATALOG): Office {
+  const activeLayout = layout ?? resolveDefaultLayout(catalog)
+  const gridW = activeLayout.w
+  const gridH = activeLayout.d
   const margin = 24
-  const minX = Math.floor(project(0, GRID_H).x) - margin - TILE_W / 2
-  const maxX = Math.ceil(project(GRID_W, 0).x) + margin + TILE_W / 2
+  const minX = Math.floor(project(0, gridH).x) - margin - TILE_W / 2
+  const maxX = Math.ceil(project(gridW, 0).x) + margin + TILE_W / 2
   const minY = Math.floor(project(0, -0.5, WALL_H).y) - margin
-  const maxY = Math.ceil(project(GRID_W, GRID_H).y) + margin + TILE_H
+  const maxY = Math.ceil(project(gridW, gridH).y) + margin + TILE_H
   const width = maxX - minX
   const height = maxY - minY
 
   const c = new Collector()
-  buildProps(c)
+  buildProps(c, activeLayout, catalog)
 
-  // Base layer: floor, walls, decor, shadows and the room plates are drawn by the world later.
+  // 底圖層：地板、外牆、牆面裝飾與地板陰影（房間名牌由 World 稍後疊加）。
   const { canvas: base, ctx } = makeCanvas(width, height)
   ctx.translate(-minX, -minY)
-  drawFloor(ctx)
-  drawOuterWalls(ctx)
+  drawFloor(ctx, gridW, gridH)
+  drawOuterWalls(ctx, gridW, gridH)
   drawWallDecor(ctx)
   drawShadows(ctx, c.shadows)
 
-  // Furniture: one cached sprite per prop.
+  // 家具與隔間：每個物件各自快取成一張精靈圖。
   c.drawables.sort((a, b) => a.key - b.key)
   const props: Prop[] = c.drawables.map((d) => {
     const pad = 0.35
@@ -470,5 +519,18 @@ export function buildOffice(): Office {
     return { key: d.key, rect: d.rect, sprite: canvas, sx: x0 - minX, sy: y0 - minY }
   })
 
-  return { width, height, minX, minY, base, props, solids: c.drawables.map((d) => d.rect) }
+  return { width, height, minX, minY, base, props, solids: c.drawables.filter((d) => d.solid).map((d) => d.rect) }
+}
+
+/** 原地重建既有 Office 的底圖、props 快取與 solids，讓 World 無需重建實例即可反映新配置。 */
+export function rebuildOffice(target: Office, layout: OfficeLayout, catalog: FurnitureCatalog = BUILTIN_CATALOG): Office {
+  const next = buildOffice(layout, catalog)
+  target.width = next.width
+  target.height = next.height
+  target.minX = next.minX
+  target.minY = next.minY
+  target.base = next.base
+  target.props = next.props
+  target.solids = next.solids
+  return target
 }

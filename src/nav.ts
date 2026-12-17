@@ -33,15 +33,31 @@ function getDoorGaps(): DoorGap[] {
 }
 
 export class NavGrid {
-  readonly cols = Math.round(GRID_W / CELL)
-  readonly rows = Math.round(GRID_H / CELL)
-  private readonly blocked: Uint8Array
+  gridW: number
+  gridH: number
+  cols: number
+  rows: number
+  private blocked: Uint8Array
   private readonly radius: number
 
-  constructor(solids: Footprint[], radius = 0.18) {
+  constructor(solids: Footprint[], radius = 0.18, gridW = GRID_W, gridH = GRID_H) {
     this.radius = radius
+    this.gridW = gridW
+    this.gridH = gridH
+    this.cols = Math.round(gridW / CELL)
+    this.rows = Math.round(gridH / CELL)
     this.blocked = new Uint8Array(this.cols * this.rows)
     this.rebuild(solids, radius)
+  }
+
+  /** 依新的空間網格尺寸與障礙物足跡重建導航網格。 */
+  resize(gridW: number, gridH: number, solids: Footprint[], radius = this.radius): void {
+    this.gridW = gridW
+    this.gridH = gridH
+    this.cols = Math.round(gridW / CELL)
+    this.rows = Math.round(gridH / CELL)
+    this.blocked = new Uint8Array(this.cols * this.rows)
+    this.rasterize(solids, radius, this.blocked)
   }
 
   /** 依據最新的障礙物足跡原地重建導航網格，確保既有模擬實體即時套用。 */
@@ -54,7 +70,7 @@ export class NavGrid {
       for (let cx = 0; cx < this.cols; cx++) {
         const gx = (cx + 0.5) * CELL
         const gy = (cy + 0.5) * CELL
-        let b = gx < 0.3 || gy < 0.3 || gx > GRID_W - 0.3 || gy > GRID_H - 0.3
+        let b = gx < 0.3 || gy < 0.3 || gx > this.gridW - 0.3 || gy > this.gridH - 0.3
         if (!b) {
           for (const s of solids) {
             if (gx > s.gx - radius && gx < s.gx + s.w + radius && gy > s.gy - radius && gy < s.gy + s.d + radius) {
@@ -207,6 +223,17 @@ export class NavGrid {
 
   center(cx: number, cy: number): Pos {
     return { gx: (cx + 0.5) * CELL, gy: (cy + 0.5) * CELL }
+  }
+
+  /** 隨機挑選一個可通行的網格中心點，供場上無對應互動家具時散步使用。 */
+  randomFree(rand: () => number = Math.random): Pos | null {
+    const freeCells: number[] = []
+    for (let i = 0; i < this.blocked.length; i++) {
+      if (this.blocked[i] === 0) freeCells.push(i)
+    }
+    if (freeCells.length === 0) return null
+    const pick = freeCells[Math.floor(rand() * freeCells.length)]
+    return this.center(pick % this.cols, Math.floor(pick / this.cols))
   }
 
   /** Closest free cell centre to a position (ring search). */

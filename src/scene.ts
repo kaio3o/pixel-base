@@ -5,7 +5,7 @@
 //   props  - 每件家具與隔間牆的快取精靈圖與佔地矩形，供角色每幀深度排序穿插。
 //   solids - 不可通行的佔地矩形清單（排除 walkable 家具，提供給尋路網格）。
 
-import type { BoxPart, FurnitureDef } from './catalog'
+import type { BoxAnim, BoxPart, FurnitureDef } from './catalog'
 import {
   TILE_W,
   TILE_H,
@@ -20,16 +20,15 @@ import {
   rng
 } from './gfx'
 import type { BoxColors } from './gfx'
-import type { OfficeLayout, PlacedFurniture } from './layout'
+import { CURATED_ZONE_THEMES, DEFAULT_ZONES, ZONE_THEME_MAP } from './layout'
+import type { FloorMaterial, OfficeLayout, OfficeZone, PlacedFurniture } from './layout'
 import {
   BUILTIN_CATALOG,
   DOORS,
   PARTITION_H,
-  ROOMS,
   WALL_H,
   resolveDefaultLayout,
   resolveFurniture,
-  roomAt,
   rotateBoxBy,
   rotatedFootprint
 } from './rooms'
@@ -42,6 +41,18 @@ export interface Footprint {
   d: number
 }
 
+export interface DynamicBoxPart {
+  gx: number
+  gy: number
+  gz: number
+  w: number
+  d: number
+  h: number
+  color: string
+  emissive?: boolean
+  anim?: BoxAnim
+}
+
 export interface Prop {
   key: number
   rect: Footprint
@@ -49,11 +60,17 @@ export interface Prop {
   /** 精靈圖在辦公室 bitmap 中的左上角位置。 */
   sx: number
   sy: number
+  /** 需隨時間/天氣動態重繪的發光或動畫方塊。 */
+  dynamicParts?: DynamicBoxPart[]
 }
 
 export interface Office {
   width: number
   height: number
+  gridW: number
+  gridH: number
+  emptyShell: boolean
+  zones: OfficeZone[]
   /** bitmap 左上角對應的辦公室像素座標。 */
   minX: number
   minY: number
@@ -319,39 +336,37 @@ function addFurniture(c: Collector, placed: PlacedFurniture, def: FurnitureDef):
 
 const WALL_COLOR = '#d6dae5'
 
-function drawOuterWalls(ctx: CanvasRenderingContext2D, gridW: number, gridH: number): void {
+function drawOuterWalls(
+  ctx: CanvasRenderingContext2D,
+  gridW: number,
+  gridH: number,
+  zones: readonly OfficeZone[],
+  emptyShell: boolean
+): void {
   const wall = palette(WALL_COLOR)
   drawBox(ctx, -0.5, 0, 0, 0.5, gridH, WALL_H, wall) // 左外牆（gx = 0 平面）
   drawBox(ctx, -0.5, -0.5, 0, 0.5, 0.5, WALL_H, wall) // 轉角柱
   drawBox(ctx, 0, -0.5, 0, gridW, 0.5, WALL_H, wall) // 右外牆（gy = 0 平面）
 
-  for (const r of ROOMS) {
-    if (r.y0 === 0) fillWallY(ctx, 0, r.x0, Math.min(r.x1, gridW), 0, 4, shade(r.accent, 0.55))
-    if (r.x0 === 0) fillWallX(ctx, 0, r.y0, Math.min(r.y1, gridH), 0, 4, shade(r.accent, 0.4))
+  fillWallY(ctx, 0, 0, gridW, 0, 4, '#5a6274')
+  fillWallX(ctx, 0, 0, gridH, 0, 4, '#474f60')
+  if (!emptyShell) {
+    for (const z of zones) {
+      const theme = ZONE_THEME_MAP.get(z.themeId) ?? CURATED_ZONE_THEMES[0]
+      if (z.y <= 0 && z.x < gridW) {
+        const x0 = Math.max(0, z.x)
+        const x1 = Math.min(gridW, z.x + z.w)
+        if (x1 > x0) fillWallY(ctx, 0, x0, x1, 0, 4, shade(theme.accent, 0.55))
+      }
+      if (z.x <= 0 && z.y < gridH) {
+        const y0 = Math.max(0, z.y)
+        const y1 = Math.min(gridH, z.y + z.d)
+        if (y1 > y0) fillWallX(ctx, 0, y0, y1, 0, 4, shade(theme.accent, 0.4))
+      }
+    }
   }
   fillWallY(ctx, 0, 0, gridW, 4, 5, '#a9b0c0')
   fillWallX(ctx, 0, 0, gridH, 4, 5, '#7e869a')
-}
-
-function windowY(ctx: CanvasRenderingContext2D, a: number, b: number): void {
-  const frame = '#eef1f7'
-  fillWallY(ctx, 0, a, b, 16, 35, frame)
-  fillWallY(ctx, 0, a + 0.12, b - 0.12, 17.5, 33.5, '#6fb9e6')
-  fillWallY(ctx, 0, a + 0.12, b - 0.12, 26, 33.5, '#8ccdf2')
-  fillWallY(ctx, 0, a + 0.12, a + 0.5, 17.5, 33.5, '#b6e2fa')
-  const mid = (a + b) / 2
-  fillWallY(ctx, 0, mid - 0.05, mid + 0.05, 17.5, 33.5, frame)
-  fillWallY(ctx, 0, a + 0.12, b - 0.12, 25.2, 26.2, frame)
-}
-
-function windowX(ctx: CanvasRenderingContext2D, a: number, b: number): void {
-  const frame = '#c4cad8'
-  fillWallX(ctx, 0, a, b, 16, 35, frame)
-  fillWallX(ctx, 0, a + 0.12, b - 0.12, 17.5, 33.5, '#5aa6d6')
-  fillWallX(ctx, 0, a + 0.12, b - 0.12, 26, 33.5, '#76bbe6')
-  const mid = (a + b) / 2
-  fillWallX(ctx, 0, mid - 0.05, mid + 0.05, 17.5, 33.5, frame)
-  fillWallX(ctx, 0, a + 0.12, b - 0.12, 25.2, 26.2, frame)
 }
 
 function posterY(ctx: CanvasRenderingContext2D, a: number, b: number, color: string): void {
@@ -380,13 +395,9 @@ function whiteboard(ctx: CanvasRenderingContext2D, a: number, b: number): void {
 }
 
 function drawWallDecor(ctx: CanvasRenderingContext2D): void {
-  windowY(ctx, 1.1, 3.5)
+  // 窗戶統一由 World.drawWindows() 繪製外框與動態窗景，避免兩層窗戶重疊
   posterY(ctx, 4.8, 6.0, '#e86d5a')
-  windowY(ctx, 7.2, 9.6)
-  windowY(ctx, 11.5, 12.9)
   whiteboard(ctx, 13.4, 17.8)
-  windowY(ctx, 18.2, 19.6)
-  windowX(ctx, 3.9, 6.1)
   posterX(ctx, 6.6, 7.6, '#6fb9e6')
   fillWallX(ctx, 0, 8.4, 13.8, 31, 38, '#2a2f3b') // 機櫃上方線槽
   for (let i = 0; i < 5; i++) fillWallX(ctx, 0, 8.7 + i * 1.05, 9.3 + i * 1.05, 32.5, 36.5, '#3d4557')
@@ -436,34 +447,106 @@ function addPartition(c: Collector, axis: 'x' | 'y', fixed: number, from: number
 
 export const CHAIR_OFFSET = { gx: 1.0, gy: -0.9 }
 
-function buildProps(c: Collector, layout: OfficeLayout, catalog: FurnitureCatalog): void {
+function buildProps(c: Collector, layout: OfficeLayout, catalog: FurnitureCatalog, emptyShell: boolean): void {
   for (const placed of layout.furniture) {
     const def = resolveFurniture(catalog, placed.furnitureId)
-    if (!def) continue
+    if (!def || def.mount) continue
     addFurniture(c, placed, def)
   }
 
-  addPartition(c, 'y', 8, 0, layout.w, DOORS.gy8)
-  addPartition(c, 'x', 11, 0, 8, DOORS.gx11)
-  addPartition(c, 'x', 6, 8, layout.d, DOORS.gx6)
-  addPartition(c, 'x', 16, 8, layout.d, DOORS.gx16)
+  if (!emptyShell) {
+    addPartition(c, 'y', 8, 0, layout.w, DOORS.gy8)
+    addPartition(c, 'x', 11, 0, 8, DOORS.gx11)
+    addPartition(c, 'x', 6, 8, layout.d, DOORS.gx6)
+    addPartition(c, 'x', 16, 8, layout.d, DOORS.gx16)
+  }
 }
 
-function drawFloor(ctx: CanvasRenderingContext2D, gridW: number, gridH: number): void {
-  for (let gy = 0; gy < gridH; gy++) {
-    for (let gx = 0; gx < gridW; gx++) {
-      const room = roomAt(gx + 0.5, gy + 0.5)
-      fillFloorRect(ctx, gx, gy, 1, 1, (gx + gy) % 2 === 0 ? room.floorA : room.floorB)
+/** 依 6 種固定像素材質繪製單一 Zone 的地板紋理（皆採硬邊 fillFloorRect）。 */
+function drawZoneMaterial(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  floorA: string,
+  floorB: string,
+  material: FloorMaterial
+): void {
+  if (material === 'solid') {
+    fillFloorRect(ctx, x0, y0, x1 - x0, y1 - y0, floorA)
+    return
+  }
+  if (material === 'carpet') {
+    fillFloorRect(ctx, x0, y0, x1 - x0, y1 - y0, floorA)
+    if (x1 - x0 > 0.6 && y1 - y0 > 0.6) {
+      fillFloorRect(ctx, x0 + 0.2, y0 + 0.2, x1 - x0 - 0.4, y1 - y0 - 0.4, floorB)
+      if (x1 - x0 > 1.2 && y1 - y0 > 1.2) {
+        fillFloorRect(ctx, x0 + 0.4, y0 + 0.4, x1 - x0 - 0.8, y1 - y0 - 0.8, floorA)
+      }
+    }
+    return
+  }
+
+  for (let gy = y0; gy < y1; gy += 1) {
+    const th = Math.min(1, y1 - gy)
+    for (let gx = x0; gx < x1; gx += 1) {
+      const tw = Math.min(1, x1 - gx)
+      if (material === 'checker') {
+        fillFloorRect(ctx, gx, gy, tw, th, (Math.floor(gx) + Math.floor(gy)) % 2 === 0 ? floorA : floorB)
+      } else if (material === 'wood') {
+        const half = Math.min(0.5, th)
+        const odd = (Math.floor(gx) + Math.floor(gy)) % 2 === 0
+        fillFloorRect(ctx, gx, gy, tw, half, odd ? floorA : floorB)
+        if (th > 0.5) fillFloorRect(ctx, gx, gy + 0.5, tw, th - 0.5, odd ? floorB : floorA)
+        fillFloorRect(ctx, gx, gy, tw, 0.05, shade(floorB, 0.85))
+      } else if (material === 'tile') {
+        fillFloorRect(ctx, gx, gy, tw, th, floorB)
+        if (tw > 0.1 && th > 0.1) fillFloorRect(ctx, gx + 0.04, gy + 0.04, tw - 0.08, th - 0.08, floorA)
+      } else if (material === 'grid') {
+        fillFloorRect(ctx, gx, gy, tw, th, floorB)
+        fillFloorRect(ctx, gx, gy, tw, Math.min(0.08, th), floorA)
+        fillFloorRect(ctx, gx, gy, Math.min(0.08, tw), th, floorA)
+      }
     }
   }
-  fillFloorRect(ctx, 7.0, 9.9, 4.2, 2.8, '#8a6fb8')
-  fillFloorRect(ctx, 7.25, 10.15, 3.7, 2.3, '#a38ad2')
-  fillFloorRect(ctx, 7.5, 10.4, 3.2, 1.8, '#8a6fb8')
-  fillFloorRect(ctx, 12.4, 1.5, 6.6, 4.8, '#3d747c')
-  fillFloorRect(ctx, 12.6, 1.7, 6.2, 4.4, '#44818a')
-  fillFloorRect(ctx, 2.0, 8.2, 0.35, 5.8, '#2b303d')
-  fillFloorRect(ctx, 3.85, 0.2, 0.7, 7.6, '#c9a171') // 開發區走道長地毯
-  for (const [a, b] of DOORS.gy8) fillFloorRect(ctx, a + 0.1, 7.55, b - a - 0.2, 0.9, 'rgba(255,255,255,0.18)')
+}
+
+function drawFloor(
+  ctx: CanvasRenderingContext2D,
+  gridW: number,
+  gridH: number,
+  zones: readonly OfficeZone[],
+  emptyShell: boolean
+): void {
+  // 基底中性地板（任何未被 zone 覆蓋到的擴展區域皆為乾淨棋盤）
+  for (let gy = 0; gy < gridH; gy++) {
+    for (let gx = 0; gx < gridW; gx++) {
+      fillFloorRect(ctx, gx, gy, 1, 1, (gx + gy) % 2 === 0 ? '#52586a' : '#4a5061')
+    }
+  }
+
+  // 依陣列順序後畫蓋先畫
+  for (const z of zones) {
+    const x0 = Math.max(0, z.x)
+    const y0 = Math.max(0, z.y)
+    const x1 = Math.min(gridW, z.x + z.w)
+    const y1 = Math.min(gridH, z.y + z.d)
+    if (x1 <= x0 || y1 <= y0) continue
+    const theme = ZONE_THEME_MAP.get(z.themeId) ?? CURATED_ZONE_THEMES[0]
+    drawZoneMaterial(ctx, x0, y0, x1, y1, theme.floorA, theme.floorB, z.material)
+  }
+
+  if (!emptyShell) {
+    fillFloorRect(ctx, 7.0, 9.9, 4.2, 2.8, '#8a6fb8')
+    fillFloorRect(ctx, 7.25, 10.15, 3.7, 2.3, '#a38ad2')
+    fillFloorRect(ctx, 7.5, 10.4, 3.2, 1.8, '#8a6fb8')
+    fillFloorRect(ctx, 12.4, 1.5, 6.6, 4.8, '#3d747c')
+    fillFloorRect(ctx, 12.6, 1.7, 6.2, 4.4, '#44818a')
+    fillFloorRect(ctx, 2.0, 8.2, 0.35, 5.8, '#2b303d')
+    fillFloorRect(ctx, 3.85, 0.2, 0.7, 7.6, '#c9a171') // 開發區走道長地毯
+    for (const [a, b] of DOORS.gy8) fillFloorRect(ctx, a + 0.1, 7.55, b - a - 0.2, 0.9, 'rgba(255,255,255,0.18)')
+  }
 }
 
 function drawShadows(ctx: CanvasRenderingContext2D, shadows: Footprint[]): void {
@@ -485,6 +568,8 @@ export function buildOffice(layout?: OfficeLayout, catalog: FurnitureCatalog = B
   const activeLayout = layout ?? resolveDefaultLayout(catalog)
   const gridW = activeLayout.w
   const gridH = activeLayout.d
+  const emptyShell = Boolean(activeLayout.emptyShell)
+  const zones: OfficeZone[] = activeLayout.zones ? activeLayout.zones : emptyShell ? [] : DEFAULT_ZONES
   const margin = 24
   const minX = Math.floor(project(0, gridH).x) - margin - TILE_W / 2
   const maxX = Math.ceil(project(gridW, 0).x) + margin + TILE_W / 2
@@ -494,14 +579,14 @@ export function buildOffice(layout?: OfficeLayout, catalog: FurnitureCatalog = B
   const height = maxY - minY
 
   const c = new Collector()
-  buildProps(c, activeLayout, catalog)
+  buildProps(c, activeLayout, catalog, emptyShell)
 
   // 底圖層：地板、外牆、牆面裝飾與地板陰影（房間名牌由 World 稍後疊加）。
   const { canvas: base, ctx } = makeCanvas(width, height)
   ctx.translate(-minX, -minY)
-  drawFloor(ctx, gridW, gridH)
-  drawOuterWalls(ctx, gridW, gridH)
-  drawWallDecor(ctx)
+  drawFloor(ctx, gridW, gridH, zones, emptyShell)
+  drawOuterWalls(ctx, gridW, gridH, zones, emptyShell)
+  if (!emptyShell) drawWallDecor(ctx)
   drawShadows(ctx, c.shadows)
 
   // 家具與隔間：每個物件各自快取成一張精靈圖。
@@ -519,7 +604,19 @@ export function buildOffice(layout?: OfficeLayout, catalog: FurnitureCatalog = B
     return { key: d.key, rect: d.rect, sprite: canvas, sx: x0 - minX, sy: y0 - minY }
   })
 
-  return { width, height, minX, minY, base, props, solids: c.drawables.filter((d) => d.solid).map((d) => d.rect) }
+  return {
+    width,
+    height,
+    gridW,
+    gridH,
+    emptyShell,
+    zones,
+    minX,
+    minY,
+    base,
+    props,
+    solids: c.drawables.filter((d) => d.solid).map((d) => d.rect)
+  }
 }
 
 /** 原地重建既有 Office 的底圖、props 快取與 solids，讓 World 無需重建實例即可反映新配置。 */
@@ -527,6 +624,10 @@ export function rebuildOffice(target: Office, layout: OfficeLayout, catalog: Fur
   const next = buildOffice(layout, catalog)
   target.width = next.width
   target.height = next.height
+  target.gridW = next.gridW
+  target.gridH = next.gridH
+  target.emptyShell = next.emptyShell
+  target.zones = next.zones
   target.minX = next.minX
   target.minY = next.minY
   target.base = next.base

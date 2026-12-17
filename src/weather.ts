@@ -2,11 +2,25 @@
 
 export type WeatherCondition = 'clear' | 'cloudy' | 'rain' | 'thunderstorm'
 
-export type WeatherDebugPreset = 'clear' | 'cloudy' | 'rain' | 'night' | 'thunderstorm' | '晴天' | '陰雨' | '夜晚' | '雷雨'
+export type TimeOfDay = 'day' | 'dusk' | 'night'
+
+export type WeatherDebugPreset =
+  | 'clear'
+  | 'dusk'
+  | 'cloudy'
+  | 'rain'
+  | 'night'
+  | 'thunderstorm'
+  | '晴天'
+  | '黃昏'
+  | '陰雨'
+  | '夜晚'
+  | '雷雨'
 
 export interface WeatherState {
   condition: WeatherCondition
   isDay: boolean
+  timeOfDay: TimeOfDay
   weatherCode: number
   isOverride: boolean
   overridePreset: WeatherDebugPreset | null
@@ -38,16 +52,36 @@ const DEFAULT_LIVE_STATE = {
   weatherCode: 0
 }
 
-const PRESET_MAP: Record<WeatherDebugPreset, { condition: WeatherCondition; isDay: boolean; weatherCode: number }> = {
-  clear: { condition: 'clear', isDay: true, weatherCode: 0 },
-  cloudy: { condition: 'cloudy', isDay: true, weatherCode: 3 },
-  rain: { condition: 'rain', isDay: true, weatherCode: 63 },
-  night: { condition: 'clear', isDay: false, weatherCode: 0 },
-  thunderstorm: { condition: 'thunderstorm', isDay: false, weatherCode: 95 },
-  晴天: { condition: 'clear', isDay: true, weatherCode: 0 },
-  陰雨: { condition: 'rain', isDay: true, weatherCode: 63 },
-  夜晚: { condition: 'clear', isDay: false, weatherCode: 0 },
-  雷雨: { condition: 'thunderstorm', isDay: false, weatherCode: 95 }
+const PRESET_MAP: Record<WeatherDebugPreset, { condition: WeatherCondition; isDay: boolean; timeOfDay: TimeOfDay; weatherCode: number }> = {
+  clear: { condition: 'clear', isDay: true, timeOfDay: 'day', weatherCode: 0 },
+  dusk: { condition: 'clear', isDay: true, timeOfDay: 'dusk', weatherCode: 1 },
+  cloudy: { condition: 'cloudy', isDay: true, timeOfDay: 'day', weatherCode: 3 },
+  rain: { condition: 'rain', isDay: true, timeOfDay: 'day', weatherCode: 63 },
+  night: { condition: 'clear', isDay: false, timeOfDay: 'night', weatherCode: 0 },
+  thunderstorm: { condition: 'thunderstorm', isDay: false, timeOfDay: 'night', weatherCode: 95 },
+  晴天: { condition: 'clear', isDay: true, timeOfDay: 'day', weatherCode: 0 },
+  黃昏: { condition: 'clear', isDay: true, timeOfDay: 'dusk', weatherCode: 1 },
+  陰雨: { condition: 'rain', isDay: true, timeOfDay: 'day', weatherCode: 63 },
+  夜晚: { condition: 'clear', isDay: false, timeOfDay: 'night', weatherCode: 0 },
+  雷雨: { condition: 'thunderstorm', isDay: false, timeOfDay: 'night', weatherCode: 95 }
+}
+
+/** 依本地時間與 isDay 推算日間 / 黃昏 / 夜晚時段。 */
+export function resolveTimeOfDay(isDay: boolean, now = new Date()): TimeOfDay {
+  if (!isDay) return 'night'
+  const minutes = now.getHours() * 60 + now.getMinutes()
+  // 17:00 - 18:30 視為黃昏過渡時段
+  if (minutes >= 17 * 60 && minutes <= 18 * 60 + 30) return 'dusk'
+  return 'day'
+}
+
+/** 依時間與天氣取得低飽和深色外部背景色。 */
+export function backdropColorFor(state: Pick<WeatherState, 'condition' | 'timeOfDay'>): string {
+  if (state.timeOfDay === 'night') return '#141821'
+  if (state.condition === 'rain' || state.condition === 'thunderstorm') return '#181E24'
+  if (state.timeOfDay === 'dusk') return '#231E29'
+  if (state.condition === 'cloudy') return '#1A202A'
+  return '#1E2430'
 }
 
 /** 將 WMO weather_code 轉換為簡化的畫面天氣狀態。 */
@@ -127,6 +161,7 @@ export class WeatherService {
       return {
         condition: overridden.condition,
         isDay: overridden.isDay,
+        timeOfDay: overridden.timeOfDay,
         weatherCode: overridden.weatherCode,
         isOverride: true,
         overridePreset: this.overridePreset,
@@ -137,6 +172,7 @@ export class WeatherService {
     return {
       condition: this.live.condition,
       isDay: this.live.isDay,
+      timeOfDay: resolveTimeOfDay(this.live.isDay),
       weatherCode: this.live.weatherCode,
       isOverride: false,
       overridePreset: null,

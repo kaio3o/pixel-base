@@ -174,9 +174,10 @@ export class Character {
 
 export class Sim {
   readonly chars = new Map<string, Character>()
-  private readonly spotOwner: Array<string | null>
+  private spotOwner: Array<string | null>
   private spots: Pos[]
-  private readonly rawHangouts: Pos[]
+  private rawHangouts: Pos[]
+  private whiteboardSpot: Pos | null = WHITEBOARD_SPOT
   private readonly rand: () => number
   private unsubDesks: (() => void) | null = null
 
@@ -204,10 +205,43 @@ export class Sim {
     return this.desks.length
   }
 
+  /** 動態更新白板站點（null 表示場上無白板）。 */
+  setWhiteboardSpot(pos: Pos | null): void {
+    this.whiteboardSpot = pos ? { ...pos } : null
+  }
+
+  /** 動態更新互動/閒置站點（依場上互動家具計算）。 */
+  setHangouts(hangouts: Pos[]): void {
+    this.rawHangouts = hangouts.map((h) => ({ ...h }))
+    this.spots = hangouts.map((h) => this.nav.nearestFree(h.gx, h.gy) ?? h)
+    this.spotOwner = this.spots.map(() => null)
+    for (const ch of this.chars.values()) {
+      if (ch.spot >= this.spots.length) ch.spot = -1
+    }
+  }
+
+  /** 若場上家具覆蓋到角色所在格，自動推移至鄰近可行走空格。 */
+  relocateBlockedCharacters(): void {
+    for (const ch of this.chars.values()) {
+      if (ch.seated || ch.mode === 'sitting' || ch.mode === 'rising') continue
+      if (this.nav.isFreeAt(ch.gx, ch.gy)) continue
+      const safe = this.nav.nearestFree(ch.gx, ch.gy)
+      if (safe) {
+        ch.gx = safe.gx
+        ch.gy = safe.gy
+      }
+      if (ch.mode === 'walking') {
+        ch.mode = 'standing'
+        ch.path = []
+      }
+    }
+  }
+
   /** 更新尋路網格，並重新對齊閒置點與受阻的行走路徑。 */
   setNav(nav: NavGrid): void {
     this.nav = nav
     this.spots = this.rawHangouts.map((h) => nav.nearestFree(h.gx, h.gy) ?? h)
+    this.relocateBlockedCharacters()
     for (const ch of this.chars.values()) {
       if (ch.mode !== 'walking') continue
       if (ch.target === 'desk') this.goToDesk(ch)
@@ -453,7 +487,11 @@ export class Sim {
 
   private walkToWhiteboard(ch: Character): void {
     this.releaseSpot(ch)
-    const goal = this.nav.nearestFree(WHITEBOARD_SPOT.gx, WHITEBOARD_SPOT.gy) ?? WHITEBOARD_SPOT
+    if (!this.whiteboardSpot) {
+      this.arriveBoard(ch)
+      return
+    }
+    const goal = this.nav.nearestFree(this.whiteboardSpot.gx, this.whiteboardSpot.gy) ?? this.whiteboardSpot
     const path = this.nav.findPath(ch, goal)
     if (!path) {
       this.arriveBoard(ch)
@@ -518,6 +556,17 @@ export class Sim {
     this.releaseSpot(ch)
     const spot = this.pickSpot(ch)
     if (spot < 0) {
+      // 場上無對應互動家具時，於可行走空格隨機散步或原地進入 Idle
+      const wander = this.nav.randomFree(this.rand)
+      if (wander) {
+        const path = this.nav.findPath(ch, wander)
+        if (path && path.length > 0) {
+          ch.path = path
+          ch.target = 'spot'
+          ch.mode = 'walking'
+          return
+        }
+      }
       ch.mode = 'standing'
       ch.idleT = 3
       return

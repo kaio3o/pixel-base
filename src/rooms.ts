@@ -358,15 +358,17 @@ export function resolveDefaultLayout(catalog: FurnitureCatalog = BUILTIN_CATALOG
 
 // --- 動態 DESKS 計算與同步 -------------------------------------------------------------------
 
-/** 從 OfficeLayout 與家具型錄計算所有具 seatOffset 的桌位（含旋轉後座位座標）。 */
+/** 從 OfficeLayout 與家具型錄計算所有具 seatOffset 或 work 互動的桌位（含旋轉後座位座標）。 */
 export function computeDesks(layout: OfficeLayout, catalog: FurnitureCatalog = BUILTIN_CATALOG): DeskSlot[] {
   const desks: DeskSlot[] = []
   for (const placed of layout.furniture) {
     const def = resolveFurniture(catalog, placed.furnitureId)
-    if (!def?.seatOffset) continue
+    if (!def) continue
+    const rawSeat = def.seatOffset ?? (def.interaction?.type === 'work' ? def.interaction.standOffset : undefined)
+    if (!rawSeat) continue
     const rot = placed.rotation
     const size = rotatedFootprint(def.w, def.d, rot)
-    const offset = rotateSeatOffsetBy(def.seatOffset, def.w, def.d, rot)
+    const offset = rotateSeatOffsetBy(rawSeat, def.w, def.d, rot)
     desks.push({
       id: placed.id,
       roomId: roomAt(placed.x + size.w / 2, placed.y + size.d / 2).id,
@@ -379,6 +381,19 @@ export function computeDesks(layout: OfficeLayout, catalog: FurnitureCatalog = B
     })
   }
   return desks
+}
+
+/** 從場上已擺放家具動態萃取互動站點（rest / drink / meet / admire），供角色閒置互動使用。 */
+export function computeInteractionSpots(layout: OfficeLayout, catalog: FurnitureCatalog = BUILTIN_CATALOG): Array<{ gx: number; gy: number }> {
+  const spots: Array<{ gx: number; gy: number }> = []
+  for (const placed of layout.furniture) {
+    const def = resolveFurniture(catalog, placed.furnitureId)
+    if (!def?.interaction || def.interaction.type === 'none' || def.interaction.type === 'work') continue
+    const raw = def.interaction.standOffset ?? { x: def.w / 2, y: def.d + 0.5 }
+    const offset = rotateSeatOffsetBy(raw, def.w, def.d, placed.rotation)
+    spots.push({ gx: placed.x + offset.x, gy: placed.y + offset.y })
+  }
+  return spots
 }
 
 type DesksListener = (desks: readonly DeskSlot[]) => void

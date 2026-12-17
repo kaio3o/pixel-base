@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pixel-base",
   "name": "Pixel Base",
-  "version": "0.4.0",
+  "version": "0.4.2",
   "description": "An isometric pixel-art virtual office for your AI agents with an interactive task whiteboard. Every agent running in Orca becomes a little office worker; manage sticky-note tasks on the meeting room whiteboard, assign projects/worktrees/sessions, and watch characters pick up and dispatch work.",
   "icon": "assets/icon.png",
   "author": {

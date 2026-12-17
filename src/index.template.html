@@ -2563,6 +2563,17 @@
       .zone-row select option {
         background: #141821;
       }
+      .weather-badge {
+        margin-left: 6px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        color: var(--pb-dim);
+        font-size: 11px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
       .edit-btn.is-primary:hover:not(:disabled) {
         filter: brightness(1.08);
       }
@@ -2684,6 +2695,7 @@
       <div id="notes" role="status" aria-live="polite"></div>
       <div id="title" class="chip">
         <b>PIXEL BASE</b> <small>virtual office</small>
+        <span id="weatherBadge" class="weather-badge" title="即時真實天氣與本地時間"></span>
         <button id="needs" class="needs" type="button" hidden aria-expanded="false" aria-controls="needsList"><i aria-hidden="true"></i><span id="needsText"></span></button>
       </div>
       <div id="needsList" class="needs-list" role="dialog" aria-label="Agents that need you" hidden>
@@ -2747,13 +2759,28 @@
         <span class="edit-badge">✎ 編輯模式</span>
         <span id="editHint" class="edit-hint">點選下方家具放置，或拖曳已擺放家具 · R 旋轉 · Del 刪除 · Esc 取消</span>
         <div class="edit-actions">
+          <select id="editPreset" class="edit-select" title="套用預設主題範本">
+            <option value="classic">主題：經典辦公室</option>
+            <option value="studio">主題：寬敞工作室</option>
+            <option value="blank">主題：純淨毛胚</option>
+          </select>
           <select id="editSize" class="edit-select" title="切換空間尺寸">
             <option value="20x14">20×14</option>
             <option value="26x18">26×18</option>
             <option value="32x22">32×22</option>
           </select>
           <button id="editShell" type="button" class="edit-btn" title="切換毛胚空房（略過預設硬裝潢與固定裝飾）">毛胚</button>
-          <button id="editZonesBtn" type="button" class="edit-btn" title="編輯區域地板材質、色盤與名牌">區域</button>
+          <button id="editDrawZone" type="button" class="edit-btn" title="在畫布上拖曳框選建立區域">▭ 框選區域</button>
+          <select id="editZoneTheme" class="edit-select" title="框選區域使用的策展色盤" hidden></select>
+          <select id="editZoneMat" class="edit-select" title="框選區域使用的地板材質" hidden>
+            <option value="wood">木紋</option>
+            <option value="tile">磁磚</option>
+            <option value="checker">棋盤</option>
+            <option value="carpet">地毯</option>
+            <option value="grid">格柵</option>
+            <option value="solid">純色</option>
+          </select>
+          <button id="editZonesBtn" type="button" class="edit-btn" title="管理區域列表與名牌">區域列表</button>
           <button id="editExportJson" type="button" class="edit-btn" title="匯出 OfficeLayout JSON 範本">匯出</button>
           <button id="editImportJson" type="button" class="edit-btn" title="匯入 OfficeLayout JSON 範本">匯入</button>
           <button id="editRotate" type="button" class="edit-btn" title="順時針旋轉 90 度 (R)" disabled>↻ 旋轉 (R)</button>

@@ -32,10 +32,10 @@ import { DEMO_USAGE, demoLimits, loadLimits, loadUsage } from './usage'
 import type { LimitsData, LimitsState, UsageData, UsageState } from './usage'
 import type { BoxPart, FurnitureDef } from './catalog'
 import { drawBox, fillFloorRect, palette, project, shade, unproject } from './gfx'
-import { CURATED_ZONE_THEMES, DEFAULT_LAYOUT, DEFAULT_ZONES, STANDARD_OFFICE_SIZES, rotateBox, rotateSeatOffset } from './layout'
+import { CURATED_ZONE_THEMES, DEFAULT_LAYOUT, DEFAULT_ZONES, STANDARD_OFFICE_SIZES, ZONE_THEME_MAP, rotateBox, rotateSeatOffset } from './layout'
 import type { FloorMaterial, OfficeLayout, OfficeZone, PlacedFurniture } from './layout'
 import { NavGrid } from './nav'
-import { computeInteractionSpots, DESKS, HANGOUTS, roomAt, syncDesks } from './rooms'
+import { BUILTIN_CATALOG, computeInteractionSpots, DEFAULT_OFFICE_LAYOUT, DESKS, HANGOUTS, roomAt, syncDesks } from './rooms'
 import { buildOffice, rebuildOffice, WHITEBOARD_RECT } from './scene'
 import type { DynamicBoxPart, Footprint, Prop } from './scene'
 import { Sim, WHITEBOARD_SPOT } from './sim'
@@ -318,7 +318,10 @@ const FURNITURE_CATALOG: FurnitureDef[] = [
   }
 ]
 
-const FURNITURE_BY_ID = new Map<string, FurnitureDef>(FURNITURE_CATALOG.map((d) => [d.id, d]))
+const FURNITURE_BY_ID = new Map<string, FurnitureDef>([
+  ...BUILTIN_CATALOG.map((d) => [d.id, d] as const),
+  ...FURNITURE_CATALOG.map((d) => [d.id, d] as const)
+])
 const FURNITURE_CATEGORIES = ['全部', '桌椅', '設備', '裝飾', '隔間', 'window', '牆飾'] as const
 
 interface RotatedFurniture {
@@ -752,8 +755,93 @@ function tryResizeOffice(newW: number, newD: number): boolean {
   return true
 }
 
+type OfficePresetId = 'classic' | 'studio' | 'blank'
+
+function buildPresetLayout(presetId: OfficePresetId): OfficeLayout {
+  if (presetId === 'classic') {
+    return {
+      version: 2,
+      w: DEFAULT_OFFICE_LAYOUT.w,
+      d: DEFAULT_OFFICE_LAYOUT.d,
+      emptyShell: false,
+      zones: DEFAULT_ZONES.map((z) => ({ ...z, labelPos: z.labelPos ? { ...z.labelPos } : undefined })),
+      furniture: DEFAULT_OFFICE_LAYOUT.furniture.map((f) => ({ ...f }))
+    }
+  }
+  if (presetId === 'studio') {
+    return {
+      version: 2,
+      w: 26,
+      d: 18,
+      emptyShell: true,
+      zones: [
+        { id: 'studio-work', x: 0, y: 0, w: 15, d: 10, themeId: 'warm-oak', material: 'wood', label: 'WORKSHOP' },
+        { id: 'studio-meet', x: 15, y: 0, w: 11, d: 10, themeId: 'teal-slate', material: 'tile', label: 'MEETING' },
+        { id: 'studio-lounge', x: 0, y: 10, w: 16, d: 8, themeId: 'lounge-plum', material: 'carpet', label: 'LOUNGE' },
+        { id: 'studio-pantry', x: 16, y: 10, w: 10, d: 8, themeId: 'pantry-cream', material: 'checker', label: 'PANTRY' }
+      ],
+      furniture: [
+        { id: 'st-win-1', furnitureId: 'wall-window', x: 3, y: 0, rotation: 0 },
+        { id: 'st-win-2', furnitureId: 'wall-window', x: 10, y: 0, rotation: 0 },
+        { id: 'st-win-3', furnitureId: 'wall-window', x: 19, y: 0, rotation: 0 },
+        { id: 'st-wb-1', furnitureId: 'wall-whiteboard', x: 15, y: 0, rotation: 0 },
+        { id: 'st-desk-1', furnitureId: 'work-desk', x: 2.5, y: 3, rotation: 0 },
+        { id: 'st-chair-1', furnitureId: 'office-chair', x: 3.1, y: 4.1, rotation: 0 },
+        { id: 'st-desk-2', furnitureId: 'work-desk', x: 6.5, y: 3, rotation: 0 },
+        { id: 'st-chair-2', furnitureId: 'office-chair', x: 7.1, y: 4.1, rotation: 0 },
+        { id: 'st-sofa-1', furnitureId: 'sofa-double', x: 3, y: 12, rotation: 0 },
+        { id: 'st-coffee-1', furnitureId: 'coffee-counter', x: 19, y: 12, rotation: 0 }
+      ]
+    }
+  }
+  return {
+    version: 2,
+    w: 20,
+    d: 14,
+    emptyShell: true,
+    zones: [],
+    furniture: []
+  }
+}
+
+function applyPresetLayout(layout: OfficeLayout, persist = true): void {
+  layoutW = layout.w
+  layoutD = layout.d
+  layoutEmptyShell = Boolean(layout.emptyShell)
+  layoutZones = (layout.zones ?? []).map((z) => ({ ...z, labelPos: z.labelPos ? { ...z.labelPos } : undefined }))
+  placedFurniture = []
+  customProps.clear()
+
+  rebuildOffice(office, { version: 2, w: layoutW, d: layoutD, emptyShell: layoutEmptyShell, zones: layoutZones, furniture: [] })
+  baseProps = [...office.props]
+  baseSolids = [...office.solids]
+  nav.resize(layoutW, layoutD, office.solids)
+  sim.setNav(nav)
+  view.setWorldSize(office.width, office.height)
+
+  const changed: string[] = []
+  for (const rawItem of layout.furniture) {
+    if (!rawItem || typeof rawItem.id !== 'string' || typeof rawItem.furnitureId !== 'string') continue
+    if (!FURNITURE_BY_ID.has(rawItem.furnitureId)) continue
+    if (typeof rawItem.x !== 'number' || typeof rawItem.y !== 'number' || !Number.isFinite(rawItem.x) || !Number.isFinite(rawItem.y)) continue
+    const rot = rawItem.rotation
+    if (rot !== 0 && rot !== 1 && rot !== 2 && rot !== 3) continue
+    const candidate: PlacedFurniture = {
+      id: rawItem.id,
+      furnitureId: rawItem.furnitureId,
+      x: Math.round(rawItem.x * 2) / 2,
+      y: Math.round(rawItem.y * 2) / 2,
+      rotation: rot
+    }
+    if (!validatePlacement(candidate).ok) continue
+    placedFurniture.push(candidate)
+    changed.push(candidate.id)
+  }
+  commitLayoutChange(changed, [], persist)
+}
+
 function loadLayoutFromStorage(): void {
-  let loaded: OfficeLayout = DEFAULT_LAYOUT
+  let loaded: OfficeLayout | null = null
   try {
     const raw = localStorage.getItem(LAYOUT_LOCAL_KEY)
     if (raw) {
@@ -771,48 +859,21 @@ function loadLayoutFromStorage(): void {
       }
     }
   } catch {
-    loaded = DEFAULT_LAYOUT
+    loaded = null
   }
-
-  layoutW = loaded.w
-  layoutD = loaded.d
-  layoutEmptyShell = Boolean(loaded.emptyShell)
-  layoutZones = (loaded.zones ?? []).map((z) => ({ ...z, labelPos: z.labelPos ? { ...z.labelPos } : undefined }))
-
-  rebuildOffice(office, { version: 2, w: layoutW, d: layoutD, emptyShell: layoutEmptyShell, zones: layoutZones, furniture: [] })
-  baseProps = [...office.props]
-  baseSolids = [...office.solids]
-  nav.resize(layoutW, layoutD, office.solids)
-  sim.setNav(nav)
-  view.setWorldSize(office.width, office.height)
-
-  placedFurniture = []
-  customProps.clear()
-  const changed: string[] = []
-  for (const rawItem of loaded.furniture) {
-    if (!rawItem || typeof rawItem.id !== 'string' || typeof rawItem.furnitureId !== 'string') continue
-    if (!FURNITURE_BY_ID.has(rawItem.furnitureId)) continue
-    if (typeof rawItem.x !== 'number' || typeof rawItem.y !== 'number' || !Number.isFinite(rawItem.x) || !Number.isFinite(rawItem.y)) continue
-    const rot = rawItem.rotation
-    if (rot !== 0 && rot !== 1 && rot !== 2 && rot !== 3) continue
-    const candidate: PlacedFurniture = {
-      id: rawItem.id,
-      furnitureId: rawItem.furnitureId,
-      x: Math.round(rawItem.x * 2) / 2,
-      y: Math.round(rawItem.y * 2) / 2,
-      rotation: rot
-    }
-    if (!validatePlacement(candidate).ok) continue
-    placedFurniture.push(candidate)
-    changed.push(candidate.id)
-  }
-  commitLayoutChange(changed, [], false)
+  // 首次無紀錄時，預設載入「經典辦公室」主題（原本的完整布局）
+  applyPresetLayout(loaded ?? buildPresetLayout('classic'), false)
 }
 
 // --- 編輯模式狀態、UI 與碰撞預覽 -----------------------------------------------------------
 
+const weatherBadgeEl = el<HTMLSpanElement>('weatherBadge')
+const editPresetSelect = el<HTMLSelectElement>('editPreset')
 const editSizeSelect = el<HTMLSelectElement>('editSize')
 const editShellBtn = el<HTMLButtonElement>('editShell')
+const editDrawZoneBtn = el<HTMLButtonElement>('editDrawZone')
+const editZoneThemeSel = el<HTMLSelectElement>('editZoneTheme')
+const editZoneMatSel = el<HTMLSelectElement>('editZoneMat')
 const editZonesBtn = el<HTMLButtonElement>('editZonesBtn')
 const editExportJsonBtn = el<HTMLButtonElement>('editExportJson')
 const editImportJsonBtn = el<HTMLButtonElement>('editImportJson')
@@ -1046,6 +1107,32 @@ function drawEditOverlay(c: CanvasRenderingContext2D): void {
     c.stroke()
   }
 
+  // 框選區域拖曳預覽
+  if (zoneDrawDrag) {
+    const x0 = Math.min(zoneDrawDrag.startGx, zoneDrawDrag.curGx)
+    const y0 = Math.min(zoneDrawDrag.startGy, zoneDrawDrag.curGy)
+    const x1 = Math.max(zoneDrawDrag.startGx, zoneDrawDrag.curGx)
+    const y1 = Math.max(zoneDrawDrag.startGy, zoneDrawDrag.curGy)
+    const zw = Math.max(1, x1 - x0)
+    const zd = Math.max(1, y1 - y0)
+    const cx0 = Math.min(x0, layoutW - 1)
+    const cy0 = Math.min(y0, layoutD - 1)
+    const cw = Math.min(zw, layoutW - cx0)
+    const cd = Math.min(zd, layoutD - cy0)
+    const theme = ZONE_THEME_MAP.get(editZoneThemeSel.value) ?? CURATED_ZONE_THEMES[0]
+    drawIsoQuad(c, cx0, cy0, cw, cd)
+    c.fillStyle = `${theme.accent}44`
+    c.fill()
+    c.strokeStyle = theme.accent
+    c.lineWidth = 2
+    c.stroke()
+    const center = project(cx0 + cw / 2, cy0 + cd / 2)
+    c.fillStyle = '#fdfdfd'
+    c.font = 'bold 12px system-ui, sans-serif'
+    c.textAlign = 'center'
+    c.fillText(`${cw}×${cd}`, view.originX() + (center.x - office.minX) * view.zoom, view.originY() + (center.y - office.minY) * view.zoom)
+  }
+
   // 已選中的家具高亮標示
   if (selectedPlacedId) {
     const sel = placedFurniture.find((p) => p.id === selectedPlacedId)
@@ -1189,6 +1276,9 @@ function refreshEditUi(): void {
   }
   editShellBtn.classList.toggle('is-on', layoutEmptyShell)
   editShellBtn.textContent = layoutEmptyShell ? '毛胚：開' : '毛胚'
+  editDrawZoneBtn.classList.toggle('is-on', zoneDrawMode)
+  editZoneThemeSel.hidden = !zoneDrawMode
+  editZoneMatSel.hidden = !zoneDrawMode
 
   const selItem = selectedPlacedId ? placedFurniture.find((p) => p.id === selectedPlacedId) : undefined
   if (selectedPlacedId && !selItem) selectedPlacedId = null
@@ -1199,7 +1289,9 @@ function refreshEditUi(): void {
   editDeleteBtn.disabled = !canDelete
   editClearBtn.disabled = placedFurniture.length === 0
 
-  if (placingDef) {
+  if (zoneDrawMode) {
+    editHintEl.textContent = '在畫布上按住並拖曳框選範圍建立區域 · [Esc] 結束框選'
+  } else if (placingDef) {
     editHintEl.textContent = `放置中：${placingDef.name} · 拖曳或點擊放置 · [R] 旋轉 · [Esc] 取消`
   } else if (selItem) {
     const def = FURNITURE_BY_ID.get(selItem.furnitureId)
@@ -1221,6 +1313,10 @@ function setEditMode(on: boolean): void {
   editDrag = null
   paletteDrag = null
   hoverGrid = null
+  if (!on) {
+    zoneDrawMode = false
+    zoneDrawDrag = null
+  }
   if (on) {
     select(null)
     if (needsChip.open) needsChip.close()
@@ -1298,6 +1394,31 @@ editClearBtn.addEventListener('click', () => {
   editDrag = null
   commitLayoutChange([], removedIds)
   toast('已清除所有自訂家具配置')
+})
+
+for (const t of CURATED_ZONE_THEMES) {
+  const opt = document.createElement('option')
+  opt.value = t.id
+  opt.textContent = t.name
+  editZoneThemeSel.append(opt)
+}
+
+editPresetSelect.addEventListener('change', () => {
+  const preset = editPresetSelect.value as OfficePresetId
+  applyPresetLayout(buildPresetLayout(preset), true)
+  view.fit()
+  toast(preset === 'classic' ? '已套用「經典辦公室」預設主題' : preset === 'studio' ? '已套用「寬敞工作室」主題' : '已套用「純淨毛胚」主題')
+})
+
+editDrawZoneBtn.addEventListener('click', () => {
+  zoneDrawMode = !zoneDrawMode
+  zoneDrawDrag = null
+  if (zoneDrawMode) {
+    placingDef = null
+    selectedPlacedId = null
+  }
+  refreshEditUi()
+  requestDraw()
 })
 
 editSizeSelect.addEventListener('change', () => {
@@ -1689,6 +1810,12 @@ canvas.addEventListener('pointerleave', () => {
 })
 
 let labelDrag: { zoneId: string; pointerId: number } | null = null
+let zoneDrawMode = false
+let zoneDrawDrag: { pointerId: number; startGx: number; startGy: number; curGx: number; curGy: number } | null = null
+
+function snapZoneInt(v: number, max: number): number {
+  return Math.max(0, Math.min(max, Math.round(v)))
+}
 
 canvas.addEventListener('pointerdown', (e) => {
   if (editMode) {
@@ -1701,6 +1828,15 @@ canvas.addEventListener('pointerdown', (e) => {
 
     const { wx, wy } = clientToBitmap(e.clientX, e.clientY)
     const raw = clientToGridRaw(e.clientX, e.clientY)
+
+    if (zoneDrawMode) {
+      const gx = snapZoneInt(raw.gx, layoutW)
+      const gy = snapZoneInt(raw.gy, layoutD)
+      zoneDrawDrag = { pointerId: e.pointerId, startGx: gx, startGy: gy, curGx: gx, curGy: gy }
+      canvas.setPointerCapture(e.pointerId)
+      requestDraw()
+      return
+    }
 
     if (placingDef) {
       const m = placingDef.mount ? snapWallMount(placingDef, raw.gx, raw.gy) : null
@@ -1776,6 +1912,13 @@ canvas.addEventListener('pointerdown', (e) => {
 
 canvas.addEventListener('pointermove', (e) => {
   if (editMode) {
+    if (zoneDrawDrag && zoneDrawDrag.pointerId === e.pointerId) {
+      const raw = clientToGridRaw(e.clientX, e.clientY)
+      zoneDrawDrag.curGx = snapZoneInt(raw.gx, layoutW)
+      zoneDrawDrag.curGy = snapZoneInt(raw.gy, layoutD)
+      requestDraw()
+      return
+    }
     if (labelDrag && labelDrag.pointerId === e.pointerId) {
       const raw = clientToGridRaw(e.clientX, e.clientY)
       const z = layoutZones.find((item) => item.id === labelDrag?.zoneId)
@@ -1851,6 +1994,38 @@ canvas.addEventListener('pointermove', (e) => {
 })
 
 canvas.addEventListener('pointerup', (e) => {
+  if (editMode && zoneDrawDrag && zoneDrawDrag.pointerId === e.pointerId) {
+    const zdrag = zoneDrawDrag
+    zoneDrawDrag = null
+    const x0 = Math.min(zdrag.startGx, zdrag.curGx)
+    const y0 = Math.min(zdrag.startGy, zdrag.curGy)
+    const x1 = Math.max(zdrag.startGx, zdrag.curGx)
+    const y1 = Math.max(zdrag.startGy, zdrag.curGy)
+    const w = Math.max(1, x1 - x0)
+    const d = Math.max(1, y1 - y0)
+    const cx0 = Math.min(x0, layoutW - 1)
+    const cy0 = Math.min(y0, layoutD - 1)
+    const cw = Math.min(w, layoutW - cx0)
+    const cd = Math.min(d, layoutD - cy0)
+    if (cw >= 1 && cd >= 1) {
+      const idx = layoutZones.length + 1
+      layoutZones.push({
+        id: `zone-${Date.now().toString(36)}`,
+        x: cx0,
+        y: cy0,
+        w: cw,
+        d: cd,
+        themeId: editZoneThemeSel.value || CURATED_ZONE_THEMES[0].id,
+        material: (editZoneMatSel.value as FloorMaterial) || 'wood',
+        label: `ZONE ${idx}`
+      })
+      rebuildSceneFromLayout(false)
+      toast(`已建立區域 (${cw}×${cd})`)
+    } else {
+      requestDraw()
+    }
+    return
+  }
   if (editMode && labelDrag && labelDrag.pointerId === e.pointerId) {
     labelDrag = null
     canvas.classList.remove('grabbing')
@@ -2011,7 +2186,14 @@ window.addEventListener('keydown', (e) => {
     }
     if (e.key === 'Escape') {
       e.preventDefault()
-      if (editDrag) {
+      if (zoneDrawDrag) {
+        zoneDrawDrag = null
+        requestDraw()
+      } else if (zoneDrawMode) {
+        zoneDrawMode = false
+        refreshEditUi()
+        requestDraw()
+      } else if (editDrag) {
         editDrag = null
         canvas.classList.remove('grabbing')
         requestDraw()
@@ -2043,6 +2225,53 @@ window.addEventListener('keydown', (e) => {
   } else return
   requestDraw()
 })
+
+// --- 即時天氣與真實本地時間同步 -------------------------------------------------------------
+
+function updateWeatherBadge(): void {
+  const st = weatherService.getState()
+  const now = new Date()
+  const hh = String(now.getHours()).padStart(2, '0')
+  const mm = String(now.getMinutes()).padStart(2, '0')
+  const icon =
+    st.condition === 'thunderstorm'
+      ? '⛈'
+      : st.condition === 'rain'
+        ? '🌧'
+        : st.condition === 'cloudy'
+          ? '☁'
+          : st.timeOfDay === 'night'
+            ? '🌙'
+            : st.timeOfDay === 'dusk'
+              ? '🌇'
+              : '☀'
+  const label =
+    st.condition === 'thunderstorm'
+      ? '雷雨'
+      : st.condition === 'rain'
+        ? '陰雨'
+        : st.condition === 'cloudy'
+          ? '多雲'
+          : st.timeOfDay === 'night'
+            ? '夜晚'
+            : st.timeOfDay === 'dusk'
+              ? '黃昏'
+              : '晴朗'
+  weatherBadgeEl.textContent = `${icon} ${label} · ${hh}:${mm}`
+  weatherBadgeEl.title = st.lastUpdated
+    ? `Open-Meteo 即時天氣（更新於 ${new Date(st.lastUpdated).toLocaleTimeString()}）`
+    : '即時天氣同步中（依本地時間切換晝夜）'
+}
+
+updateWeatherBadge()
+weatherService.subscribe(() => {
+  updateWeatherBadge()
+  kick()
+})
+setInterval(() => {
+  updateWeatherBadge()
+  kick()
+}, 30_000)
 
 // --- selection & profile card ----------------------------------------------------------------
 

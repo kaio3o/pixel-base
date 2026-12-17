@@ -111,6 +111,9 @@ export class WeatherService {
   private lastError: string | null = null
   private timerId: ReturnType<typeof setInterval> | null = null
   private inFlight = false
+  private sunriseMs: number | null = null
+  private sunsetMs: number | null = null
+  private readonly listeners = new Set<(state: WeatherState) => void>()
 
   constructor(options: WeatherOptions = {}) {
     this.latitude = options.latitude ?? DEFAULT_LAT
@@ -119,9 +122,40 @@ export class WeatherService {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   }
 
-  /** 啟動定期輪詢並立即嘗試抓取一次即時天氣。 */
+  /** 訂閱天氣/時間狀態更新。 */
+  subscribe(listener: (state: WeatherState) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private notify(): void {
+    const st = this.getState()
+    for (const fn of this.listeners) fn(st)
+  }
+
+  /** 啟動定期輪詢並立即嘗試抓取真實地理座標與即時天氣。 */
   start(): void {
     if (this.timerId !== null) return
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const { latitude, longitude } = pos.coords
+            if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+              this.setCoordinates(latitude, longitude)
+            }
+          },
+          () => {
+            // 使用者未授權定位時靜默維持預設座標
+          },
+          { timeout: 5000, maximumAge: 30 * 60 * 1000 }
+        )
+      } catch {
+        // 忽略不支援的環境
+      }
+    }
     void this.refresh()
     this.timerId = setInterval(() => {
       void this.refresh()
@@ -154,6 +188,18 @@ export class WeatherService {
     }
   }
 
+  private resolveLiveTimeOfDay(): TimeOfDay {
+    const nowMs = Date.now()
+    if (this.sunsetMs !== null && this.sunriseMs !== null) {
+      // 真實日落前 45 分鐘至日落後 20 分鐘、或日出前後 25 分鐘視為黃昏/晨昏過渡
+      if (nowMs >= this.sunsetMs - 45 * 60_000 && nowMs <= this.sunsetMs + 20 * 60_000) return 'dusk'
+      if (nowMs >= this.sunriseMs - 25 * 60_000 && nowMs <= this.sunriseMs + 25 * 60_000) return 'dusk'
+      if (nowMs > this.sunsetMs + 20 * 60_000 || nowMs < this.sunriseMs - 25 * 60_000) return 'night'
+      return 'day'
+    }
+    return resolveTimeOfDay(this.live.isDay)
+  }
+
   /** 取得目前生效的天氣狀態（若有手動覆寫則優先回傳覆寫狀態）。 */
   getState(): WeatherState {
     if (this.overridePreset !== null) {
@@ -169,10 +215,11 @@ export class WeatherService {
         lastError: this.lastError
       }
     }
+    const timeOfDay = this.resolveLiveTimeOfDay()
     return {
       condition: this.live.condition,
-      isDay: this.live.isDay,
-      timeOfDay: resolveTimeOfDay(this.live.isDay),
+      isDay: timeOfDay !== 'night',
+      timeOfDay,
       weatherCode: this.live.weatherCode,
       isOverride: false,
       overridePreset: null,
@@ -181,7 +228,7 @@ export class WeatherService {
     }
   }
 
-  /** 從 Open-Meteo 抓取即時 weather_code 與 is_day；失敗時安全降級不拋錯。 */
+  /** 從 Open-Meteo 抓取即時 weather_code、is_day 與日出日落時間；失敗時安全降級不拋錯。 */
   async refresh(): Promise<WeatherState> {
     if (this.inFlight || typeof fetch !== 'function') {
       return this.getState()
@@ -194,7 +241,8 @@ export class WeatherService {
     try {
       const url =
         `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(String(this.latitude))}` +
-        `&longitude=${encodeURIComponent(String(this.longitude))}&current=weather_code,is_day`
+        `&longitude=${encodeURIComponent(String(this.longitude))}` +
+        `&current=weather_code,is_day&daily=sunrise,sunset&timezone=auto&forecast_days=1`
 
       const res = await fetch(url, {
         method: 'GET',
@@ -206,6 +254,7 @@ export class WeatherService {
 
       const payload = (await res.json()) as {
         current?: { weather_code?: unknown; is_day?: unknown }
+        daily?: { sunrise?: unknown[]; sunset?: unknown[] }
       }
       const rawCode = payload?.current?.weather_code
       const rawIsDay = payload?.current?.is_day
@@ -214,6 +263,11 @@ export class WeatherService {
         throw new Error('無效的 weather_code 格式')
       }
 
+      const rawSunrise = payload?.daily?.sunrise?.[0]
+      const rawSunset = payload?.daily?.sunset?.[0]
+      this.sunriseMs = typeof rawSunrise === 'string' && Number.isFinite(Date.parse(rawSunrise)) ? Date.parse(rawSunrise) : null
+      this.sunsetMs = typeof rawSunset === 'string' && Number.isFinite(Date.parse(rawSunset)) ? Date.parse(rawSunset) : null
+
       this.live = {
         weatherCode: rawCode,
         condition: parseWeatherCode(rawCode),
@@ -221,6 +275,7 @@ export class WeatherService {
       }
       this.lastUpdated = Date.now()
       this.lastError = null
+      this.notify()
     } catch (err) {
       // 若尚未成功取得過即時資料，安全降級回預設晴天狀態；已有資料則保留或維持安全預設
       if (this.lastUpdated === null) {

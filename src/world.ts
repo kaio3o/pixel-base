@@ -5,7 +5,7 @@ import { agentColor } from './board'
 import type { BoardCard, BoardColumn } from './board'
 import { bubbleFor, drawBubble, drawCharacter, drawConfetti, drawRing, drawTag, LOOKS, STATUS_COLOR } from './character'
 import type { BubbleKind } from './character'
-import { drawBox, drawPixelText, drawPlate, fillPoly, fillWallX, fillWallY, palette, project, shade, textWidth } from './gfx'
+import { drawBox, drawPixelText, drawPlate, fillWallX, fillWallY, palette, project, shade, textWidth } from './gfx'
 import { CURATED_ZONE_THEMES, ZONE_THEME_MAP } from './layout'
 import type { Character, Sim } from './sim'
 import { WHITEBOARD_RECT } from './scene'
@@ -428,48 +428,6 @@ export class World {
     ctx.restore()
   }
 
-  /** 依窗戶位置與天氣/時間，往地板投射 2:1 斜角室內光束。 */
-  private drawWindowBeams(state: WeatherState, nowSec: number): void {
-    const windows = this.activeWindows()
-    if (windows.length === 0) return
-    const flash = this.lightningLevel(state, nowSec)
-    let beamColor: string | null = null
-    if (state.condition === 'thunderstorm') {
-      beamColor = flash > 0 ? 'rgba(185, 210, 255, 0.16)' : null
-    } else if (state.condition === 'rain') {
-      beamColor = null
-    } else if (state.timeOfDay === 'day') {
-      beamColor = state.condition === 'clear' ? 'rgba(255, 245, 212, 0.14)' : 'rgba(220, 232, 245, 0.08)'
-    } else if (state.timeOfDay === 'dusk') {
-      beamColor = 'rgba(255, 178, 128, 0.11)'
-    } else if (state.condition === 'clear') {
-      beamColor = 'rgba(145, 178, 255, 0.08)'
-    }
-    if (!beamColor) return
-
-    const { ctx, office } = this
-    ctx.save()
-    ctx.translate(-office.minX, -office.minY)
-    for (const win of windows) {
-      const a = win.a + 0.15
-      const b = win.b - 0.15
-      if (win.axis === 'y') {
-        fillPoly(
-          ctx,
-          [project(a, 0, 0), project(b, 0, 0), project(b + 0.65, 2.5, 0), project(a + 0.65, 2.5, 0)],
-          beamColor
-        )
-      } else {
-        fillPoly(
-          ctx,
-          [project(0, a, 0), project(0, b, 0), project(2.5, b + 0.65, 0), project(2.5, a + 0.65, 0)],
-          beamColor
-        )
-      }
-    }
-    ctx.restore()
-  }
-
   /** 繪製家具上帶 emissive 或簡易動畫（blink/pulse/float）的動態部件。 */
   private drawDynamicParts(parts: DynamicBoxPart[], state: WeatherState, nowSec: number): void {
     const { ctx, office } = this
@@ -506,14 +464,27 @@ export class World {
     ctx.restore()
   }
 
-  /** 移除全畫面壓暗遮罩，僅於雷雨閃電瞬間保留極微弱環境閃光。 */
+  /** 依目前時間與天氣疊加低調環境濾鏡（不使用窗戶光束，維持室內細節與微光清晰度）。 */
   private drawAmbientFilter(state: WeatherState, nowSec: number): void {
+    const { ctx, office } = this
     const flash = this.lightningLevel(state, nowSec)
-    if (state.condition === 'thunderstorm' && flash > 0) {
-      const { ctx, office } = this
-      ctx.fillStyle = 'rgba(190, 215, 255, 0.10)'
-      ctx.fillRect(0, 0, office.width, office.height)
+    let tint: string | null = null
+
+    if (state.condition === 'thunderstorm') {
+      tint = flash > 0 ? 'rgba(185, 210, 255, 0.14)' : 'rgba(16, 22, 42, 0.32)'
+    } else if (state.timeOfDay === 'night') {
+      tint = state.condition === 'rain' ? 'rgba(14, 22, 48, 0.30)' : 'rgba(12, 18, 44, 0.26)'
+    } else if (state.timeOfDay === 'dusk') {
+      tint = 'rgba(48, 28, 52, 0.15)'
+    } else if (state.condition === 'rain') {
+      tint = 'rgba(36, 56, 92, 0.16)'
+    } else if (state.condition === 'cloudy') {
+      tint = 'rgba(95, 112, 138, 0.08)'
     }
+
+    if (!tint) return
+    ctx.fillStyle = tint
+    ctx.fillRect(0, 0, office.width, office.height)
   }
 
   compose(): void {
@@ -532,7 +503,6 @@ export class World {
     this.drawWindows(weather, nowSec)
     this.drawWallPosters()
     this.drawWallWhiteboard()
-    this.drawWindowBeams(weather, nowSec)
 
     // Selection ring goes on the floor, under everything standing on it.
     const sel = this.selectedId ? this.sim.chars.get(this.selectedId) : undefined

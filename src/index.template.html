@@ -2512,6 +2512,57 @@
         background: var(--pb-accent);
         border-color: var(--pb-accent);
       }
+      .edit-btn.is-on {
+        color: var(--pb-accent);
+        background: rgba(240, 179, 90, 0.16);
+        border-color: rgba(240, 179, 90, 0.55);
+      }
+      .edit-select {
+        height: 24px;
+        padding: 0 6px;
+        color: var(--pb-fg);
+        background: rgba(255, 255, 255, 0.07);
+        border: 1px solid var(--pb-line);
+        border-radius: 5px;
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .edit-select option {
+        background: #141821;
+        color: var(--pb-fg);
+      }
+      .zone-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 300px;
+        overflow-y: auto;
+      }
+      .zone-row {
+        display: grid;
+        grid-template-columns: 1.2fr 52px 52px 52px 52px 92px 82px auto;
+        gap: 6px;
+        align-items: center;
+        padding: 6px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--pb-line);
+        border-radius: 6px;
+      }
+      .zone-row input,
+      .zone-row select {
+        height: 24px;
+        padding: 0 5px;
+        color: var(--pb-fg);
+        background: rgba(13, 16, 24, 0.9);
+        border: 1px solid var(--pb-line);
+        border-radius: 4px;
+        font: inherit;
+        font-size: 11px;
+      }
+      .zone-row select option {
+        background: #141821;
+      }
       .edit-btn.is-primary:hover:not(:disabled) {
         filter: brightness(1.08);
       }
@@ -2696,6 +2747,15 @@
         <span class="edit-badge">✎ 編輯模式</span>
         <span id="editHint" class="edit-hint">點選下方家具放置，或拖曳已擺放家具 · R 旋轉 · Del 刪除 · Esc 取消</span>
         <div class="edit-actions">
+          <select id="editSize" class="edit-select" title="切換空間尺寸">
+            <option value="20x14">20×14</option>
+            <option value="26x18">26×18</option>
+            <option value="32x22">32×22</option>
+          </select>
+          <button id="editShell" type="button" class="edit-btn" title="切換毛胚空房（略過預設硬裝潢與固定裝飾）">毛胚</button>
+          <button id="editZonesBtn" type="button" class="edit-btn" title="編輯區域地板材質、色盤與名牌">區域</button>
+          <button id="editExportJson" type="button" class="edit-btn" title="匯出 OfficeLayout JSON 範本">匯出</button>
+          <button id="editImportJson" type="button" class="edit-btn" title="匯入 OfficeLayout JSON 範本">匯入</button>
           <button id="editRotate" type="button" class="edit-btn" title="順時針旋轉 90 度 (R)" disabled>↻ 旋轉 (R)</button>
           <button id="editDelete" type="button" class="edit-btn is-danger" title="刪除選取家具 (Delete / Backspace)" disabled>🗑 刪除</button>
           <button id="editClear" type="button" class="edit-btn is-danger" title="清除所有自訂擺放的家具">清空</button>
@@ -2719,6 +2779,32 @@
         <button id="zin" title="Zoom in (+)" aria-label="Zoom in">+</button>
         <button id="fit" title="Fit office to view (0)">FIT</button>
         <button id="one" title="Actual size">1:1</button>
+      </div>
+      <div id="zoneModal" class="b-modal" hidden>
+        <div class="b-dialog" style="width: min(760px, 95vw)">
+          <div class="b-dialog-head">地板區域（Zones）與材質管理（陣列順序為後畫蓋先畫）</div>
+          <div class="b-dim">提供 10 組策展色盤與 6 種像素材質；名牌可直接改字或隱藏，也可在編輯模式下拖曳名牌位置。</div>
+          <div id="zoneListEl" class="zone-list"></div>
+          <div class="b-dialog-foot">
+            <button id="zoneAddBtn" type="button" class="b-btn">＋ 新增區域</button>
+            <div class="b-foot-r">
+              <button id="zoneCloseBtn" type="button" class="b-btn b-btn-primary">完成</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="layoutJsonModal" class="b-modal" hidden>
+        <div class="b-dialog">
+          <div id="layoutJsonTitle" class="b-dialog-head">OfficeLayout JSON 範本</div>
+          <textarea id="layoutJsonText" class="b-textarea b-code" placeholder="貼上 OfficeLayout JSON..."></textarea>
+          <div id="layoutJsonErr" class="b-err" hidden></div>
+          <div class="b-dialog-foot">
+            <div class="b-foot-r">
+              <button id="layoutJsonCancel" type="button" class="b-btn">關閉</button>
+              <button id="layoutJsonApply" type="button" class="b-btn b-btn-primary">套用範本</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div id="boardOverlay" role="dialog" aria-modal="true" aria-label="任務白板" hidden>
         <div class="wb-frame">

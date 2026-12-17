@@ -5,22 +5,37 @@ import { agentColor } from './board'
 import type { BoardCard, BoardColumn } from './board'
 import { bubbleFor, drawBubble, drawCharacter, drawConfetti, drawRing, drawTag, LOOKS, STATUS_COLOR } from './character'
 import type { BubbleKind } from './character'
-import { drawPixelText, drawPlate, fillWallX, fillWallY, project, shade, textWidth } from './gfx'
-import { ROOMS } from './rooms'
+import { drawBox, drawPixelText, drawPlate, fillPoly, fillWallX, fillWallY, palette, project, shade, textWidth } from './gfx'
+import { CURATED_ZONE_THEMES, ZONE_THEME_MAP } from './layout'
 import type { Character, Sim } from './sim'
 import { WHITEBOARD_RECT } from './scene'
-import type { Office, Prop } from './scene'
+import type { DynamicBoxPart, Office, Prop } from './scene'
 import { weatherService } from './weather'
 import type { WeatherState } from './weather'
 
-interface OfficeWindow {
+export interface OfficeWindow {
   axis: 'x' | 'y'
   a: number
   b: number
   frame: string
 }
 
-const OFFICE_WINDOWS: OfficeWindow[] = [
+export interface WallPosterItem {
+  axis: 'x' | 'y'
+  a: number
+  b: number
+  color: string
+}
+
+export interface WallWhiteboardRect {
+  axis: 'x' | 'y'
+  a: number
+  b: number
+  z0: number
+  z1: number
+}
+
+export const DEFAULT_OFFICE_WINDOWS: OfficeWindow[] = [
   { axis: 'y', a: 1.1, b: 3.5, frame: '#eef1f7' },
   { axis: 'y', a: 7.2, b: 9.6, frame: '#eef1f7' },
   { axis: 'y', a: 11.5, b: 12.9, frame: '#eef1f7' },
@@ -60,7 +75,10 @@ export class World {
   boardCards: BoardCard[] = []
   /** 滑鼠懸停在牆面白板上時高光外框。 */
   whiteboardHover = false
-  private readonly whiteboardQuad: Array<{ x: number; y: number }>
+  private whiteboardQuad: Array<{ x: number; y: number }>
+  private whiteboardRect: WallWhiteboardRect | null = { axis: 'y', ...WHITEBOARD_RECT }
+  private customWindows: OfficeWindow[] | null = null
+  private customPosters: WallPosterItem[] = []
 
   constructor(
     readonly office: Office,
@@ -74,16 +92,42 @@ export class World {
     ctx.imageSmoothingEnabled = false
     this.ctx = ctx
 
-    const { a, b, z0, z1 } = WHITEBOARD_RECT
-    const corners = [project(a, 0, z1), project(b, 0, z1), project(b, 0, z0), project(a, 0, z0)]
-    this.whiteboardQuad = corners.map((p) => ({ x: p.x - office.minX, y: p.y - office.minY }))
+    this.whiteboardQuad = this.computeWhiteboardQuad(this.whiteboardRect!)
 
     // 啟動即時天氣同步輪詢（失敗時會自動安全降級為晴天）
     weatherService.start()
   }
 
+  private computeWhiteboardQuad(rect: WallWhiteboardRect): Array<{ x: number; y: number }> {
+    const p = (g: number, z: number) => (rect.axis === 'y' ? project(g, 0, z) : project(0, g, z))
+    const corners = [p(rect.a, rect.z1), p(rect.b, rect.z1), p(rect.b, rect.z0), p(rect.a, rect.z0)]
+    return corners.map((pt) => ({ x: pt.x - this.office.minX, y: pt.y - this.office.minY }))
+  }
+
+  /** 更新動態窗戶清單（傳入 null 恢復非毛胚預設窗戶）。 */
+  setWindows(windows: OfficeWindow[] | null): void {
+    this.customWindows = windows
+  }
+
+  /** 更新動態牆面海報清單。 */
+  setWallPosters(posters: WallPosterItem[]): void {
+    this.customPosters = posters
+  }
+
+  /** 更新牆面白板位置（null 表示場上無白板）。 */
+  setWhiteboardRect(rect: WallWhiteboardRect | null): void {
+    this.whiteboardRect = rect
+    this.whiteboardQuad = rect ? this.computeWhiteboardQuad(rect) : []
+  }
+
+  private activeWindows(): OfficeWindow[] {
+    if (this.customWindows !== null) return this.customWindows
+    return this.office.emptyShell ? [] : DEFAULT_OFFICE_WINDOWS
+  }
+
   /** 測試點是否在 MEETING 房牆面白板命中區內（bitmap 座標）。 */
   hitTestWhiteboard(wx: number, wy: number): boolean {
+    if (this.whiteboardQuad.length < 4) return false
     return pointInConvexQuad(wx, wy, this.whiteboardQuad)
   }
 
@@ -106,18 +150,32 @@ export class World {
   }
 
   private drawWallWhiteboard(): void {
+    if (!this.whiteboardRect) return
     const { ctx, office } = this
-    const { a, b, z0, z1 } = WHITEBOARD_RECT
+    const { axis, a, b, z0, z1 } = this.whiteboardRect
+    const fillWb = (a0: number, a1: number, zb0: number, zb1: number, color: string) => {
+      if (axis === 'y') fillWallY(ctx, 0, a0, a1, zb0, zb1, color)
+      else fillWallX(ctx, 0, a0, a1, zb0, zb1, color)
+    }
     ctx.save()
     ctx.translate(-office.minX, -office.minY)
+    // 若非預設白板（如自訂擺放或毛胚模式），畫出完整白板底框
+    if (this.office.emptyShell || axis !== 'y' || a !== WHITEBOARD_RECT.a || b !== WHITEBOARD_RECT.b) {
+      fillWb(a, b, z0, z1, '#9aa3b5')
+      fillWb(a + 0.1, b - 0.1, z0 + 1.5, z1 - 1.5, '#f6f8fc')
+      for (const frac of [0.25, 0.5, 0.75]) {
+        const p = a + 0.14 + (b - a - 0.28) * frac
+        fillWb(p, p + 0.04, z0 + 2.2, z1 - 2.2, '#dce2ee')
+      }
+    }
 
     // Hover 高光外框
     if (this.whiteboardHover) {
-      fillWallY(ctx, 0, a - 0.08, b + 0.08, z0 - 0.8, z1 + 0.8, '#f0b35a')
-      fillWallY(ctx, 0, a + 0.08, b - 0.08, z0 + 1.2, z1 - 1.2, '#f6f8fc')
+      fillWb(a - 0.08, b + 0.08, z0 - 0.8, z1 + 0.8, '#f0b35a')
+      fillWb(a + 0.08, b - 0.08, z0 + 1.2, z1 - 1.2, '#f6f8fc')
       for (const frac of [0.25, 0.5, 0.75]) {
-        const x = a + 0.14 + (b - a - 0.28) * frac
-        fillWallY(ctx, 0, x, x + 0.04, 15.2, 29.8, '#dce2ee')
+        const p = a + 0.14 + (b - a - 0.28) * frac
+        fillWb(p, p + 0.04, 15.2, 29.8, '#dce2ee')
       }
     }
 
@@ -134,7 +192,7 @@ export class World {
       // 白板筆手畫欄位標題小橫線
       const hx0 = innerL + ci * colW + 0.14
       const hx1 = innerL + (ci + 1) * colW - 0.16
-      fillWallY(ctx, 0, hx0, hx1, 29.0, 29.6, WALL_COL_MARKERS[ci])
+      fillWb(hx0, hx1, 29.0, 29.6, WALL_COL_MARKERS[ci])
 
       const colCards = active.filter((c) => c.column === col)
       const shown = colCards.slice(0, MAX_PER_COL)
@@ -148,17 +206,17 @@ export class World {
         const noteTop = 27.6 - row * 4.1 - (subCol === 1 ? 0.25 : 0)
         const noteBot = noteTop - noteH
         // 短方塊便利貼陰影 + 紙色 + 頂部膠條
-        fillWallY(ctx, 0, gx0 + 0.03, gx1 + 0.03, noteBot - 0.35, noteTop - 0.35, 'rgba(20,24,33,0.2)')
-        fillWallY(ctx, 0, gx0, gx1, noteBot, noteTop, colColor)
-        fillWallY(ctx, 0, gx0, gx1, noteTop - 0.6, noteTop, shade(colColor, 0.84))
+        fillWb(gx0 + 0.03, gx1 + 0.03, noteBot - 0.35, noteTop - 0.35, 'rgba(20,24,33,0.2)')
+        fillWb(gx0, gx1, noteBot, noteTop, colColor)
+        fillWb(gx0, gx1, noteTop - 0.6, noteTop, shade(colColor, 0.84))
         // 待審核異常狀態小點（紅/黃）
         if (card.column === 'review' && (card.reviewStatus === 'blocked' || card.reviewStatus === 'waiting')) {
           const dotCol = card.reviewStatus === 'blocked' ? '#ef4444' : '#facc15'
-          fillWallY(ctx, 0, gx1 - 0.12, gx1 - 0.02, noteTop - 1.2, noteTop - 0.3, dotCol)
+          fillWb(gx1 - 0.12, gx1 - 0.02, noteTop - 1.2, noteTop - 0.3, dotCol)
         }
         if (card.orcaStatus) {
           const stateColor = card.orcaStatus === 'done' ? STATUS_COLOR.completed : STATUS_COLOR[card.orcaStatus]
-          fillWallY(ctx, 0, gx0 + 0.03, gx0 + 0.13, noteBot + 0.25, noteBot + 0.95, stateColor)
+          fillWb(gx0 + 0.03, gx0 + 0.13, noteBot + 0.25, noteBot + 0.95, stateColor)
         }
         drawn++
       })
@@ -167,7 +225,7 @@ export class World {
     const overflow = Math.max(0, active.length - drawn, active.length - MAX_WALL_NOTES)
     if (overflow > 0) {
       const label = `+${Math.min(overflow, 99)}`
-      const anchor = project(b - 0.35, 0, z0 + 2.5)
+      const anchor = axis === 'y' ? project(b - 0.35, 0, z0 + 2.5) : project(0, b - 0.35, z0 + 2.5)
       const tw = textWidth(label) + 4
       const lx = Math.round(anchor.x - tw)
       const ly = Math.round(anchor.y - 6)
@@ -199,9 +257,12 @@ export class World {
     if (isStorm) {
       skyLow = flash > 0 ? '#7b93c9' : '#202738'
       skyHigh = flash > 0 ? '#9ab0e0' : '#2c354c'
-    } else if (!state.isDay) {
+    } else if (state.timeOfDay === 'night') {
       skyLow = state.condition === 'rain' ? '#182238' : '#141c33'
       skyHigh = state.condition === 'rain' ? '#121a2d' : '#0d1326'
+    } else if (state.timeOfDay === 'dusk') {
+      skyLow = isRain ? '#473e52' : '#735368'
+      skyHigh = isRain ? '#2c293c' : '#3a3456'
     } else if (state.condition === 'rain') {
       skyLow = '#4b5d73'
       skyHigh = '#5e728a'
@@ -210,10 +271,13 @@ export class World {
       skyHigh = '#8ea1b5'
     }
 
+    const windows = this.activeWindows()
+    if (windows.length === 0) return
+
     ctx.save()
     ctx.translate(-office.minX, -office.minY)
 
-    OFFICE_WINDOWS.forEach((win, winIdx) => {
+    windows.forEach((win, winIdx) => {
       const g0 = win.a + 0.12
       const g1 = win.b - 0.12
       const mid = (win.a + win.b) / 2
@@ -224,6 +288,8 @@ export class World {
       }
 
       const corners = [proj(g0, WIN_Z1), proj(g1, WIN_Z1), proj(g1, WIN_Z0), proj(g0, WIN_Z0)]
+      // 先繪製外窗框，再裁切玻璃內部天空與雨滴
+      fillPane(win.a, win.b, 16, 35, win.frame)
       let minX = Infinity
       let maxX = -Infinity
       let minY = Infinity
@@ -254,19 +320,25 @@ export class World {
       fillPane(g0, g1, WIN_Z0, WIN_Z1, skyLow)
       fillPane(g0, g1, 26, WIN_Z1, skyHigh)
 
-      if (state.isDay && state.condition === 'clear') {
+      if (state.timeOfDay === 'day' && state.condition === 'clear') {
         fillPane(g0, Math.min(g1, g0 + 0.38), WIN_Z0, WIN_Z1, '#b6e2fa')
         // 緩慢飄動的像素白雲
         const cloudOffset = Math.floor((nowSec * 2 + winIdx * 11) % (bw + 12)) - 6
         ctx.fillStyle = '#eef8ff'
         ctx.fillRect(bx0 + cloudOffset, by0 + 4, 7, 2)
         ctx.fillRect(bx0 + cloudOffset + 1, by0 + 3, 4, 1)
-      } else if (state.isDay && state.condition === 'cloudy') {
+      } else if (state.timeOfDay === 'dusk' && !isRain) {
+        // 黃昏暮光雲帶
+        fillPane(g0, g1, WIN_Z0, 21.5, '#9d6a6b')
+        const cloudOffset = Math.floor((nowSec * 2 + winIdx * 9) % (bw + 12)) - 6
+        ctx.fillStyle = '#c88c7e'
+        ctx.fillRect(bx0 + cloudOffset, by0 + 5, 8, 2)
+      } else if (state.timeOfDay === 'day' && state.condition === 'cloudy') {
         const cloudOffset = Math.floor((nowSec * 3 + winIdx * 9) % (bw + 14)) - 7
         ctx.fillStyle = '#c8d3e0'
         ctx.fillRect(bx0 + cloudOffset, by0 + 4, 9, 2)
         ctx.fillRect(bx0 + cloudOffset + 2, by0 + 3, 5, 1)
-      } else if (!state.isDay && !isRain) {
+      } else if (state.timeOfDay === 'night' && !isRain) {
         // 夜晚星點與彎月（全數使用整數 fillRect）
         const starCount = state.condition === 'clear' ? 5 : 2
         for (let s = 0; s < starCount; s++) {
@@ -283,6 +355,29 @@ export class World {
           ctx.fillRect(mx, my, 3, 3)
           ctx.fillStyle = skyHigh
           ctx.fillRect(mx + 1, my, 2, 2)
+        }
+      }
+
+      // 窗內遠景建築剪影（維持低飽和深色剪影）
+      const skylineColor =
+        state.timeOfDay === 'night' || isStorm
+          ? '#0b101d'
+          : state.timeOfDay === 'dusk'
+            ? '#2a2234'
+            : isRain
+              ? '#364457'
+              : '#4a6b8a'
+      const span = g1 - g0
+      const segs = 4
+      for (let s = 0; s < segs; s++) {
+        const s0 = g0 + (span * s) / segs
+        const s1 = g0 + (span * (s + 1)) / segs
+        const hOff = ((winIdx * 7 + s * 5) % 4) + 1.5
+        fillPane(s0, s1, WIN_Z0, WIN_Z0 + hOff, skylineColor)
+        if ((state.timeOfDay === 'night' || state.timeOfDay === 'dusk') && (winIdx + s) % 2 === 0) {
+          const lp = proj((s0 + s1) / 2, WIN_Z0 + hOff * 0.55)
+          ctx.fillStyle = state.timeOfDay === 'dusk' ? '#e8b878' : '#7b95c9'
+          ctx.fillRect(Math.round(lp.x), Math.round(lp.y), 1, 1)
         }
       }
 
@@ -312,36 +407,132 @@ export class World {
     ctx.restore()
   }
 
-  /** 於所有 props 與角色繪製完畢後疊加晝夜/陰雨半透明環境濾鏡。 */
-  private drawAmbientFilter(state: WeatherState, nowSec: number): void {
+  /** 繪製家具化的牆面海報。 */
+  private drawWallPosters(): void {
+    if (this.customPosters.length === 0) return
     const { ctx, office } = this
-    const flash = this.lightningLevel(state, nowSec)
-    let tint: string | null = null
-
-    if (state.condition === 'thunderstorm') {
-      tint = flash > 0 ? 'rgba(180, 205, 255, 0.16)' : 'rgba(18, 24, 46, 0.38)'
-    } else if (!state.isDay) {
-      tint = state.condition === 'rain' ? 'rgba(16, 26, 56, 0.38)' : 'rgba(14, 22, 52, 0.34)'
-    } else if (state.condition === 'rain') {
-      tint = 'rgba(40, 65, 105, 0.22)'
-    } else if (state.condition === 'cloudy') {
-      tint = 'rgba(105, 125, 155, 0.12)'
+    ctx.save()
+    ctx.translate(-office.minX, -office.minY)
+    for (const p of this.customPosters) {
+      if (p.axis === 'y') {
+        fillWallY(ctx, 0, p.a, p.b, 15, 31, '#f4f6fa')
+        fillWallY(ctx, 0, p.a + 0.1, p.b - 0.1, 16.5, 29.5, p.color)
+        fillWallY(ctx, 0, p.a + 0.25, p.b - 0.25, 22, 25, shade(p.color, 1.35))
+        fillWallY(ctx, 0, p.a + 0.25, p.b - 0.45, 18, 19.2, '#fdfdfd')
+      } else {
+        fillWallX(ctx, 0, p.a, p.b, 15, 31, '#e8ecf4')
+        fillWallX(ctx, 0, p.a + 0.1, p.b - 0.1, 16.5, 29.5, p.color)
+        fillWallX(ctx, 0, p.a + 0.25, p.b - 0.25, 22, 25, shade(p.color, 1.35))
+      }
     }
+    ctx.restore()
+  }
 
-    if (!tint) return
-    ctx.fillStyle = tint
-    ctx.fillRect(0, 0, office.width, office.height)
+  /** 依窗戶位置與天氣/時間，往地板投射 2:1 斜角室內光束。 */
+  private drawWindowBeams(state: WeatherState, nowSec: number): void {
+    const windows = this.activeWindows()
+    if (windows.length === 0) return
+    const flash = this.lightningLevel(state, nowSec)
+    let beamColor: string | null = null
+    if (state.condition === 'thunderstorm') {
+      beamColor = flash > 0 ? 'rgba(185, 210, 255, 0.16)' : null
+    } else if (state.condition === 'rain') {
+      beamColor = null
+    } else if (state.timeOfDay === 'day') {
+      beamColor = state.condition === 'clear' ? 'rgba(255, 245, 212, 0.14)' : 'rgba(220, 232, 245, 0.08)'
+    } else if (state.timeOfDay === 'dusk') {
+      beamColor = 'rgba(255, 178, 128, 0.11)'
+    } else if (state.condition === 'clear') {
+      beamColor = 'rgba(145, 178, 255, 0.08)'
+    }
+    if (!beamColor) return
+
+    const { ctx, office } = this
+    ctx.save()
+    ctx.translate(-office.minX, -office.minY)
+    for (const win of windows) {
+      const a = win.a + 0.15
+      const b = win.b - 0.15
+      if (win.axis === 'y') {
+        fillPoly(
+          ctx,
+          [project(a, 0, 0), project(b, 0, 0), project(b + 0.65, 2.5, 0), project(a + 0.65, 2.5, 0)],
+          beamColor
+        )
+      } else {
+        fillPoly(
+          ctx,
+          [project(0, a, 0), project(0, b, 0), project(2.5, b + 0.65, 0), project(2.5, a + 0.65, 0)],
+          beamColor
+        )
+      }
+    }
+    ctx.restore()
+  }
+
+  /** 繪製家具上帶 emissive 或簡易動畫（blink/pulse/float）的動態部件。 */
+  private drawDynamicParts(parts: DynamicBoxPart[], state: WeatherState, nowSec: number): void {
+    const { ctx, office } = this
+    const darkAmbient = state.timeOfDay !== 'day' || state.condition === 'rain' || state.condition === 'thunderstorm'
+    ctx.save()
+    ctx.translate(-office.minX, -office.minY)
+    for (const p of parts) {
+      let gz = p.gz
+      if (p.anim === 'float') {
+        gz += Math.round(Math.sin(nowSec * 2.5))
+      }
+      let drawColor = p.color
+      let glowAlpha = 0
+      if (p.anim === 'blink') {
+        const on = Math.floor(nowSec * 1.6) % 2 === 0
+        drawColor = on ? p.color : shade(p.color, 0.4)
+        if (on && p.emissive && darkAmbient) glowAlpha = 0.22
+      } else if (p.anim === 'pulse') {
+        const wave = 0.5 + 0.5 * Math.sin(nowSec * 2.8)
+        drawColor = shade(p.color, 0.78 + wave * 0.35)
+        if (p.emissive && darkAmbient) glowAlpha = 0.1 + wave * 0.14
+      } else if (p.emissive && darkAmbient) {
+        drawColor = shade(p.color, 1.18)
+        glowAlpha = state.timeOfDay === 'night' ? 0.18 : 0.12
+      }
+
+      drawBox(ctx, p.gx, p.gy, gz, p.w, p.d, p.h, palette(drawColor))
+      if (glowAlpha > 0) {
+        const center = project(p.gx + p.w / 2, p.gy + p.d / 2, gz + p.h * 0.4)
+        ctx.fillStyle = `rgba(110, 215, 255, ${glowAlpha.toFixed(2)})`
+        ctx.fillRect(Math.round(center.x - 6), Math.round(center.y - 4), 12, 8)
+      }
+    }
+    ctx.restore()
+  }
+
+  /** 移除全畫面壓暗遮罩，僅於雷雨閃電瞬間保留極微弱環境閃光。 */
+  private drawAmbientFilter(state: WeatherState, nowSec: number): void {
+    const flash = this.lightningLevel(state, nowSec)
+    if (state.condition === 'thunderstorm' && flash > 0) {
+      const { ctx, office } = this
+      ctx.fillStyle = 'rgba(190, 215, 255, 0.10)'
+      ctx.fillRect(0, 0, office.width, office.height)
+    }
   }
 
   compose(): void {
     const { ctx, office } = this
+    if (this.canvas.width !== office.width || this.canvas.height !== office.height) {
+      this.canvas.width = office.width
+      this.canvas.height = office.height
+      ctx.imageSmoothingEnabled = false
+      if (this.whiteboardRect) this.whiteboardQuad = this.computeWhiteboardQuad(this.whiteboardRect)
+    }
     const weather = weatherService.getState()
     const nowSec = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000
 
     ctx.clearRect(0, 0, office.width, office.height)
     ctx.drawImage(office.base, 0, 0)
     this.drawWindows(weather, nowSec)
+    this.drawWallPosters()
     this.drawWallWhiteboard()
+    this.drawWindowBeams(weather, nowSec)
 
     // Selection ring goes on the floor, under everything standing on it.
     const sel = this.selectedId ? this.sim.chars.get(this.selectedId) : undefined
@@ -357,15 +548,23 @@ export class World {
     for (let i = 0; i <= props.length; i++) {
       slots[i].sort((a, b) => a.gx + a.gy - (b.gx + b.gy))
       for (const ch of slots[i]) this.drawChar(ch)
-      if (i < props.length) ctx.drawImage(props[i].sprite, props[i].sx, props[i].sy)
+      if (i < props.length) {
+        const prop = props[i]
+        ctx.drawImage(prop.sprite, prop.sx, prop.sy)
+        if (prop.dynamicParts?.length) this.drawDynamicParts(prop.dynamicParts, weather, nowSec)
+      }
     }
 
     this.drawAmbientFilter(weather, nowSec)
 
-    // Overlays: room plates, bubbles, name tags and confetti stay readable on top.
-    for (const r of ROOMS) {
-      const p = project(r.label.gx, r.label.gy, 0)
-      drawPlate(ctx, r.name, p.x - office.minX, p.y - office.minY, r.accent)
+    // Overlays: zone plates, bubbles, name tags and confetti stay readable on top.
+    for (const z of office.zones) {
+      if (z.labelHidden || !z.label.trim()) continue
+      const theme = ZONE_THEME_MAP.get(z.themeId) ?? CURATED_ZONE_THEMES[0]
+      const lx = z.labelPos?.gx ?? z.x + 1.2
+      const ly = z.labelPos?.gy ?? z.y + 0.9
+      const p = project(lx, ly, 0)
+      drawPlate(ctx, z.label, p.x - office.minX, p.y - office.minY, theme.accent)
     }
     for (const ch of this.sim.chars.values()) {
       const f = this.feet(ch)

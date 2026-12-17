@@ -14,11 +14,17 @@ export class Viewport {
   vh = 1
 
   constructor(
-    readonly worldW: number,
-    readonly worldH: number
+    public worldW: number,
+    public worldH: number
   ) {
     this.cx = worldW / 2
     this.cy = worldH / 2
+  }
+
+  setWorldSize(worldW: number, worldH: number): void {
+    this.worldW = worldW
+    this.worldH = worldH
+    this.fit()
   }
 
   resize(vw: number, vh: number): void {

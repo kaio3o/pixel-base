@@ -16,7 +16,15 @@
 - **A warning when a plan limit is nearly used up:** the Usage chip turns amber from 70% of a window and red from 90%, and the dock says how long until it resets.
 - **A profile card** when you click a character: Orca's own state and how long it has lasted, the task, the agent's last five finished runs, a choice of 14 looks (suit, hoodie, lab coat, sweater, safety vest; the look is only a costume, it says nothing about the agent), and two buttons: **Focus terminal** and **Open workspace**.
 - **Interactive Meeting-Room Whiteboard & Sticky-Note Dispatch:** Click the whiteboard on the Meeting room wall (or the toolbar **白板** button) to open a full-screen 5-column whiteboard (`backlog`, `ready`, `working`, `review`, `done`). Supports single/JSON batch sticky-note creation, Markdown task details, dependency locking, `targetFiles` conflict warnings, project/worktree selection, existing chat session continuation via title combobox, context menu actions, and persistent terminal/dispatch logs. When returning to the office, the assigned character walks to the whiteboard, picks up the sticky note with a 💡 bubble, returns to its desk, and dispatches the task.
+- **Interactive Office Editor & Dynamic Layout:** Edit furniture placement and desks directly in the office, with automatic `NavGrid` rebuilds, BFS connectivity checks, and custom furniture catalog import/validation.
+- **Dynamic Window Weather & Ambient Lighting:** Real-time window weather effects, pixel rain, and an ambient lighting layer.
 - **No external AI calls or telemetry.** Pixel Base only talks to your local Orca host and local Orca CLI.
+
+## What's new in v0.4.1
+
+- **Interactive office editor:** Place, move, and remove furniture interactively with automatic `NavGrid` rebuild and BFS pathfinding connectivity checks.
+- **Dynamic `OfficeLayout` & custom furniture catalog:** Office rendering, solid obstacles, and desks are driven dynamically by `OfficeLayout`, with support for importing and validating custom furniture catalogs.
+- **Dynamic window weather & ambient lighting:** Added dynamic window weather, pixel rain animations, and ambient lighting.
 
 ![Profile card](docs/profile-card.png)
 

@@ -2240,7 +2240,8 @@ const adoptedKeys = new Set<string>(
 
 const adoptBtn = el<HTMLButtonElement>('boardAdoptToggle')
 const refreshAdoptBtn = (): void => {
-  adoptBtn.textContent = adoptOn ? '📌 自動收錄對話：開' : '📌 自動收錄對話：關'
+  adoptBtn.textContent = adoptOn ? '自動收錄：開' : '自動收錄：關'
+  adoptBtn.classList.toggle('is-on', adoptOn)
 }
 adoptBtn.addEventListener('click', () => {
   adoptOn = !adoptOn

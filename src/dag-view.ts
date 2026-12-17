@@ -47,7 +47,7 @@ function clip(text: string, max: number): string {
 export function renderDag(cards: readonly BoardCard[], h: DagHandlers): HTMLElement {
   const wrap = document.createElement('div')
   wrap.className = 'b-dag'
-  wrap.style.cssText = 'overflow:auto;width:100%;height:100%;padding:8px'
+  wrap.style.cssText = 'grid-column:1/-1;overflow:auto;min-height:0;padding:8px'
   if (cards.length === 0) {
     wrap.textContent = '尚無任務。'
     return wrap

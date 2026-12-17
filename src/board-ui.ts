@@ -95,20 +95,21 @@ function byId<T extends HTMLElement>(id: string): T {
 export class BoardOverlay {
   private readonly root = byId<HTMLDivElement>('boardOverlay')
   private readonly colsEl = byId<HTMLDivElement>('boardCols')
-  private readonly viewToggle = byId<HTMLButtonElement>('boardViewToggle')
+  private readonly viewBoardBtn = byId<HTMLButtonElement>('boardViewBoard')
+  private readonly viewDagBtn = byId<HTMLButtonElement>('boardViewDag')
   private dagMode = false
   private readonly summaryEl = byId<HTMLSpanElement>('boardSummary')
   private readonly noticeEl = byId<HTMLDivElement>('boardNotice')
   private readonly closeBtn = byId<HTMLButtonElement>('boardClose')
   private readonly addBtn = byId<HTMLButtonElement>('boardAdd')
   private readonly importBtn = byId<HTMLButtonElement>('boardImportBtn')
-
-  // 批次匯入 Modal
   private readonly importModal = byId<HTMLDivElement>('boardImportModal')
   private readonly importText = byId<HTMLTextAreaElement>('boardImportText')
   private readonly importErr = byId<HTMLDivElement>('boardImportErr')
   private readonly importConfirm = byId<HTMLButtonElement>('boardImportConfirm')
   private readonly importCancel = byId<HTMLButtonElement>('boardImportCancel')
+
+  // 批次匯入 Modal
 
   // 編輯 Modal
   private readonly editModal = byId<HTMLDivElement>('boardEditModal')
@@ -326,6 +327,45 @@ export class BoardOverlay {
     }, 4500)
   }
 
+  /** 切換視圖前先複製舊畫面，作為翻頁動畫的「上一張紙」。 */
+  private snapshotForFlip(): HTMLElement | null {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null
+    const host = this.colsEl.offsetParent as HTMLElement | null
+    if (!host) return null
+    const snap = this.colsEl.cloneNode(true) as HTMLElement
+    snap.removeAttribute('id')
+    Object.assign(snap.style, {
+      position: 'absolute',
+      left: `${this.colsEl.offsetLeft}px`,
+      top: `${this.colsEl.offsetTop}px`,
+      width: `${this.colsEl.offsetWidth}px`,
+      height: `${this.colsEl.offsetHeight}px`,
+      background: '#f8fafc',
+      zIndex: '6',
+      pointerEvents: 'none',
+      transformOrigin: 'top center',
+      backfaceVisibility: 'hidden',
+      boxShadow: '0 14px 22px rgba(15,23,42,.28)'
+    })
+    host.append(snap)
+    return snap
+  }
+
+  /** 白板翻頁：舊畫面以上緣為軸，由上往下翻出，露出新畫面。 */
+  private playFlip(snap: HTMLElement): void {
+    const anim = snap.animate(
+      [
+        { transform: 'perspective(1500px) rotateX(0deg)', opacity: 1 },
+        { transform: 'perspective(1500px) rotateX(55deg)', opacity: 1, offset: 0.6 },
+        { transform: 'perspective(1500px) rotateX(90deg)', opacity: 0.6 }
+      ],
+      { duration: 700, easing: 'cubic-bezier(.45,.05,.75,.45)', fill: 'forwards' }
+    )
+    const done = (): void => snap.remove()
+    anim.onfinish = done
+    anim.oncancel = done
+  }
+
   render(): void {
     const conflicts = getTargetFileConflicts(this.cards)
     const activeCount = this.cards.filter((c) => c.column !== 'done').length
@@ -336,10 +376,17 @@ export class BoardOverlay {
     if (conflictCount > 0) parts.push(`⚠️ 路徑衝突 ${conflictCount} 張`)
     this.summaryEl.textContent = parts.join(' · ')
 
-    this.viewToggle.textContent = this.dagMode ? '▦ 看板視圖' : '🕸 DAG 視圖'
-    this.viewToggle.onclick = () => {
-      this.dagMode = !this.dagMode
-      this.render()
+    this.colsEl.classList.remove('is-dragging')
+    for (const [btn, dag] of [[this.viewBoardBtn, false], [this.viewDagBtn, true]] as const) {
+      btn.classList.toggle('is-on', this.dagMode === dag)
+      btn.setAttribute('aria-pressed', String(this.dagMode === dag))
+      btn.onclick = () => {
+        if (this.dagMode === dag) return
+        const snap = this.snapshotForFlip()
+        this.dagMode = dag
+        this.render()
+        if (snap) this.playFlip(snap)
+      }
     }
     this.colsEl.replaceChildren()
     if (this.dagMode) {
@@ -405,13 +452,14 @@ export class BoardOverlay {
         sec.classList.remove('drag-over')
         const cardId = this.draggingId || e.dataTransfer?.getData('text/plain') || ''
         this.draggingId = null
+        this.colsEl.classList.remove('is-dragging')
         if (cardId) this.moveCard(cardId, col.id)
       })
 
       if (colCards.length === 0) {
         const empty = document.createElement('div')
         empty.className = 'b-empty'
-        empty.textContent = col.id === 'backlog' ? '點上方「＋ 貼新便條」或「批次匯入」' : '將便利貼拖曳貼至此區'
+        empty.textContent = col.id === 'backlog' ? '從下方便利貼本撕一張貼上來' : '將便利貼拖曳貼至此區'
         list.append(empty)
       } else {
         colCards.forEach((card, idx) => {
@@ -445,11 +493,13 @@ export class BoardOverlay {
 
     el.addEventListener('dragstart', (e) => {
       this.draggingId = card.id
+      this.colsEl.classList.add('is-dragging')
       el.classList.add('dragging')
       e.dataTransfer?.setData('text/plain', card.id)
     })
     el.addEventListener('dragend', () => {
       this.draggingId = null
+      this.colsEl.classList.remove('is-dragging')
       el.classList.remove('dragging')
     })
     el.addEventListener('click', (e) => {

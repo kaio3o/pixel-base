@@ -992,6 +992,7 @@
       }
       .b-top h1 {
         margin: 0;
+        padding: 6px 18px;
         font-family: var(--wb-hand);
         font-size: 20px;
         font-weight: 800;
@@ -1005,6 +1006,53 @@
         color: #475569;
         font-size: 13px;
         font-weight: 600;
+      }
+      .b-ink {
+        position: relative;
+        background: transparent;
+        border: 0;
+        padding: 2px 4px;
+        font-family: var(--wb-hand);
+        font-size: 16px;
+        font-weight: 800;
+        color: #1e3a8a;
+        text-shadow: 0.5px 0.5px 0 rgba(30, 58, 138, 0.25);
+        cursor: pointer;
+      }
+      .b-ink:hover {
+        color: #1d4ed8;
+        transform: rotate(-1.5deg);
+      }
+      .b-ink:focus-visible {
+        outline: 2px solid #2563eb;
+        outline-offset: 2px;
+      }
+      .b-back {
+        font-size: 20px;
+        color: #334155;
+      }
+      .b-nav {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-left: 10px;
+      }
+      /* 每個項目各自被紅色白板筆圈起來 */
+      .b-circle {
+        --circle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 40' preserveAspectRatio='none'%3E%3Cpath d='M12,22 C5,8 30,2 52,3 C80,4 97,10 96,21 C95,34 72,38 48,37 C24,36 3,33 5,17 C6,10 14,6 22,5' fill='none' stroke='%23dc2626' stroke-width='2.4' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+        padding: 6px 18px;
+        background-image: var(--circle);
+        background-size: 100% 100%;
+        background-repeat: no-repeat;
+      }
+      .b-circle.alt {
+        --circle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 40' preserveAspectRatio='none'%3E%3Cpath d='M20,6 C46,1 86,2 95,16 C101,30 66,39 40,38 C14,37 2,28 4,18 C6,8 26,3 44,3' fill='none' stroke='%23dc2626' stroke-width='2.4' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+      }
+      /* 目前選中的選項：圈內再加螢光筆底線 */
+      .b-circle.is-on {
+        background-image: var(--circle), linear-gradient(transparent 58%, rgba(250, 204, 21, 0.6) 58% 88%, transparent 88%);
+        background-size: 100% 100%, calc(100% - 28px) 100%;
+        background-position: 0 0, center;
       }
       .b-top-actions {
         margin-left: auto;
@@ -1158,8 +1206,16 @@
         font-family: var(--wb-hand);
         color: #94a3b8;
         font-size: 12px;
-        border: 1.5px dashed rgba(100, 116, 139, 0.35);
+        border: 1.5px dashed transparent;
         border-radius: 6px;
+        transition: border-color 0.15s;
+      }
+      #boardCols.is-dragging .b-empty {
+        border-color: rgba(100, 116, 139, 0.55);
+      }
+      #boardCols.is-dragging .b-col.drag-over .b-empty {
+        border-color: #2563eb;
+        color: #2563eb;
       }
       /* 實體便利貼卡片（Post-it） */
       .b-card {
@@ -1359,15 +1415,91 @@
       /* 底部鋁製白板筆槽與白板筆/板擦裝飾 */
       .wb-tray {
         flex: none;
-        height: 18px;
+        height: 84px;
         display: flex;
-        align-items: center;
+        align-items: flex-end;
+        padding-bottom: 12px;
         justify-content: flex-end;
-        gap: 10px;
+        gap: 22px;
         padding: 0 24px;
         background: linear-gradient(180deg, #dbe2ec 0%, #b8c2d1 55%, #94a3b8 100%);
         border-top: 1px solid #ffffff;
         user-select: none;
+      }
+      #boardSummary {
+        margin-right: auto;
+        font-family: var(--wb-hand);
+        color: #334155;
+        font-size: 13px;
+        font-weight: 700;
+      }
+      .wb-tools {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      /* 一疊便利貼：頂張可按「貼新便利貼」，上面再放 JSON 匯入 */
+      .wb-pad-wrap {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+      }
+      /* 疊在便利貼上方的小標籤按鈕，不動到下面的便利貼 */
+      .wb-pad-json {
+        font-family: var(--wb-hand);
+        font-size: 12px;
+        font-weight: 700;
+        color: #1e3a8a;
+        background: #ffffff;
+        border: 1.5px solid #94a3b8;
+        border-radius: 6px;
+        padding: 1px 10px;
+        box-shadow: 0 1px 0 rgba(15, 23, 42, 0.2);
+        cursor: pointer;
+      }
+      .wb-pad-json:hover {
+        background: #f1f5f9;
+      }
+      .wb-pad {
+        position: relative;
+        width: 150px;
+        height: 46px;
+        transform: rotate(-2deg);
+      }
+      .wb-pad-layer {
+        position: absolute;
+        inset: 0;
+        background: #fde68a;
+        border-radius: 2px 2px 10px 2px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.3);
+      }
+      .wb-pad-l2 {
+        transform: translate(3px, 4px) rotate(2.5deg);
+        background: #fcd34d;
+      }
+      .wb-pad-l1 {
+        transform: translate(1.5px, 2px) rotate(1deg);
+        background: #fde047;
+      }
+      .wb-pad-top {
+        position: relative;
+        display: block;
+        width: 100%;
+        height: 100%;
+        cursor: pointer;
+        transition: transform 0.12s;
+        background: linear-gradient(180deg, #f5df6c 0 6px, #fff3a8 6px 100%);
+        border: 1px solid #e3cc59;
+        border-radius: 2px 2px 10px 2px;
+        box-shadow: 0 2px 4px rgba(15, 23, 42, 0.28);
+      }
+      .wb-pad-top:hover {
+        transform: translate(-1px, -2px) rotate(-1deg);
+      }
+      .wb-pad button:focus-visible {
+        outline: 2px solid #2563eb;
+        outline-offset: 2px;
       }
       .wb-eraser {
         width: 44px;
@@ -2723,25 +2855,34 @@
       <div id="boardOverlay" role="dialog" aria-modal="true" aria-label="任務白板" hidden>
         <div class="wb-frame">
           <header class="b-top">
-            <h1>✎ 團隊任務白板</h1>
-            <span id="boardSummary"></span>
-            <div class="b-top-actions">
-              <button id="boardViewToggle" type="button" class="b-btn">🕸 DAG 視圖</button>
-              <button id="boardAdd" type="button" class="b-btn b-btn-primary">＋ 貼新便條</button>
-              <button id="boardImportBtn" type="button" class="b-btn">📥 貼上 JSON 批次匯入</button>
-              <button id="boardAdoptToggle" type="button" class="b-btn" title="外部開啟的對話自動變成便條">📌 自動收錄對話</button>
-              <button id="boardLogsBtn" type="button" class="b-btn">📋 紀錄<span id="boardLogBadge" class="log-badge" hidden>0</span></button>
-              <button id="boardClose" type="button" class="b-btn b-btn-return">← 返回辦公室</button>
+            <button id="boardClose" type="button" class="b-ink b-circle" title="返回辦公室" aria-label="返回辦公室">[←]</button>
+            <h1 class="b-circle alt">團隊任務白板</h1>
+            <div class="b-nav">
+              <button id="boardViewBoard" type="button" class="b-ink b-circle">白板</button>
+              <button id="boardViewDag" type="button" class="b-ink b-circle alt">DAG</button>
+              <button id="boardAdoptToggle" type="button" class="b-ink b-circle" title="外部開啟的對話自動變成便條">自動收錄</button>
+              <button id="boardLogsBtn" type="button" class="b-ink b-circle alt">紀錄<span id="boardLogBadge" class="log-badge" hidden>0</span></button>
             </div>
           </header>
           <div id="boardNotice" role="status" aria-live="polite" hidden></div>
           <div id="boardCols"></div>
-          <div class="wb-tray" aria-hidden="true">
-            <span class="wb-marker" style="--mc: #1e293b"></span>
-            <span class="wb-marker" style="--mc: #2563eb"></span>
-            <span class="wb-marker" style="--mc: #dc2626"></span>
-            <span class="wb-marker" style="--mc: #16a34a"></span>
-            <span class="wb-eraser"></span>
+          <div class="wb-tray">
+            <span id="boardSummary"></span>
+            <div class="wb-pad-wrap">
+              <button id="boardImportBtn" type="button" class="wb-pad-json" title="貼上 JSON 批次匯入便條">{ } JSON 匯入</button>
+              <div class="wb-pad">
+                <span class="wb-pad-layer wb-pad-l2" aria-hidden="true"></span>
+                <span class="wb-pad-layer wb-pad-l1" aria-hidden="true"></span>
+                <button id="boardAdd" type="button" class="wb-pad-top" title="貼新便利貼" aria-label="貼新便利貼"></button>
+              </div>
+            </div>
+            <div class="wb-tools" aria-hidden="true">
+              <span class="wb-marker" style="--mc: #1e293b"></span>
+              <span class="wb-marker" style="--mc: #2563eb"></span>
+              <span class="wb-marker" style="--mc: #dc2626"></span>
+              <span class="wb-marker" style="--mc: #16a34a"></span>
+              <span class="wb-eraser"></span>
+            </div>
           </div>
         </div>
       </div>

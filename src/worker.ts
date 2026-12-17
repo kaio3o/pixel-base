@@ -1180,6 +1180,7 @@ export default function activate(orca: WorkerApi): void {
     const branch = safeCliValue(text(input, 'branch'), 'branch')
     const project = safeCliValue(await resolveProject(text(input, 'project').trim()), 'project')
     const targetSessionId = safeCliValue(text(input, 'targetSessionId'), 'targetSessionId')
+    const baseBranch = safeCliValue(text(input, 'baseBranch'), 'baseBranch')
     const surfaceRaw = text(input, 'surface').trim().toLowerCase()
     const surface = surfaceRaw === 'chat' || surfaceRaw === 'terminal' ? surfaceRaw : ''
 
@@ -1208,6 +1209,7 @@ export default function activate(orca: WorkerApi): void {
       try {
         const args = ['worktree', 'create', '--name', wtName]
         if (project) args.push('--project', project)
+        if (baseBranch) args.push('--base-branch', baseBranch)
         args.push('--agent', agent)
         if (model) args.push('--model', model)
         if (effort) args.push('--effort', effort)

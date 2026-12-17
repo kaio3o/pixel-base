@@ -7,6 +7,7 @@ import {
   agentColor,
   agentLabel,
   getBlockingDeps,
+  wouldCreateCycle,
   getTargetFileConflicts,
   makeCardId,
   parseBatchJson,
@@ -15,6 +16,7 @@ import {
 } from './board'
 import type { BoardCard, BoardColumn } from './board'
 import type { WorkspaceInfo } from './feed'
+import { renderDag } from './dag-view'
 import { CustomSelect, closeActiveCustomSelect } from './custom-select'
 
 export interface AgentOption {
@@ -93,18 +95,21 @@ function byId<T extends HTMLElement>(id: string): T {
 export class BoardOverlay {
   private readonly root = byId<HTMLDivElement>('boardOverlay')
   private readonly colsEl = byId<HTMLDivElement>('boardCols')
+  private readonly viewBoardBtn = byId<HTMLButtonElement>('boardViewBoard')
+  private readonly viewDagBtn = byId<HTMLButtonElement>('boardViewDag')
+  private dagMode = false
   private readonly summaryEl = byId<HTMLSpanElement>('boardSummary')
   private readonly noticeEl = byId<HTMLDivElement>('boardNotice')
   private readonly closeBtn = byId<HTMLButtonElement>('boardClose')
   private readonly addBtn = byId<HTMLButtonElement>('boardAdd')
   private readonly importBtn = byId<HTMLButtonElement>('boardImportBtn')
-
-  // 批次匯入 Modal
   private readonly importModal = byId<HTMLDivElement>('boardImportModal')
   private readonly importText = byId<HTMLTextAreaElement>('boardImportText')
   private readonly importErr = byId<HTMLDivElement>('boardImportErr')
   private readonly importConfirm = byId<HTMLButtonElement>('boardImportConfirm')
   private readonly importCancel = byId<HTMLButtonElement>('boardImportCancel')
+
+  // 批次匯入 Modal
 
   // 編輯 Modal
   private readonly editModal = byId<HTMLDivElement>('boardEditModal')
@@ -133,6 +138,8 @@ export class BoardOverlay {
   private readonly fWsRefresh = byId<HTMLButtonElement>('bfWsRefresh')
   private readonly fFiles = byId<HTMLTextAreaElement>('bfFiles')
   private readonly fDeps = byId<HTMLDivElement>('bfDeps')
+  private readonly fAutoStart = byId<HTMLInputElement>('bfAutoStart')
+  private readonly fAutoAccept = byId<HTMLInputElement>('bfAutoAccept')
   private readonly fMetaWrap = byId<HTMLDivElement>('bfMetaWrap')
   private readonly fMeta = byId<HTMLDivElement>('bfMeta')
   private readonly fErr = byId<HTMLDivElement>('bfErr')
@@ -320,6 +327,45 @@ export class BoardOverlay {
     }, 4500)
   }
 
+  /** 切換視圖前先複製舊畫面，作為翻頁動畫的「上一張紙」。 */
+  private snapshotForFlip(): HTMLElement | null {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null
+    const host = this.colsEl.offsetParent as HTMLElement | null
+    if (!host) return null
+    const snap = this.colsEl.cloneNode(true) as HTMLElement
+    snap.removeAttribute('id')
+    Object.assign(snap.style, {
+      position: 'absolute',
+      left: `${this.colsEl.offsetLeft}px`,
+      top: `${this.colsEl.offsetTop}px`,
+      width: `${this.colsEl.offsetWidth}px`,
+      height: `${this.colsEl.offsetHeight}px`,
+      background: '#f8fafc',
+      zIndex: '6',
+      pointerEvents: 'none',
+      transformOrigin: 'top center',
+      backfaceVisibility: 'hidden',
+      boxShadow: '0 14px 22px rgba(15,23,42,.28)'
+    })
+    host.append(snap)
+    return snap
+  }
+
+  /** 白板翻頁：舊畫面以上緣為軸，由上往下翻出，露出新畫面。 */
+  private playFlip(snap: HTMLElement): void {
+    const anim = snap.animate(
+      [
+        { transform: 'perspective(1500px) rotateX(0deg)', opacity: 1 },
+        { transform: 'perspective(1500px) rotateX(55deg)', opacity: 1, offset: 0.6 },
+        { transform: 'perspective(1500px) rotateX(90deg)', opacity: 0.6 }
+      ],
+      { duration: 700, easing: 'cubic-bezier(.45,.05,.75,.45)', fill: 'forwards' }
+    )
+    const done = (): void => snap.remove()
+    anim.onfinish = done
+    anim.oncancel = done
+  }
+
   render(): void {
     const conflicts = getTargetFileConflicts(this.cards)
     const activeCount = this.cards.filter((c) => c.column !== 'done').length
@@ -330,7 +376,44 @@ export class BoardOverlay {
     if (conflictCount > 0) parts.push(`⚠️ 路徑衝突 ${conflictCount} 張`)
     this.summaryEl.textContent = parts.join(' · ')
 
+    this.colsEl.classList.remove('is-dragging')
+    for (const [btn, dag] of [[this.viewBoardBtn, false], [this.viewDagBtn, true]] as const) {
+      btn.classList.toggle('is-on', this.dagMode === dag)
+      btn.setAttribute('aria-pressed', String(this.dagMode === dag))
+      btn.onclick = () => {
+        if (this.dagMode === dag) return
+        const snap = this.snapshotForFlip()
+        this.dagMode = dag
+        this.render()
+        if (snap) this.playFlip(snap)
+      }
+    }
     this.colsEl.replaceChildren()
+    if (this.dagMode) {
+      this.colsEl.append(
+        renderDag(this.cards, {
+          onOpen: (id) => this.openEdit(id),
+          onLink: (from, to) => {
+            const target = this.cards.find((c) => c.id === to)
+            if (!target) return
+            target.dependsOn = [...target.dependsOn, from]
+            target.updatedAt = Date.now()
+            this.cb.onChange()
+            this.render()
+          },
+          onUnlink: (from, to) => {
+            const target = this.cards.find((c) => c.id === to)
+            if (!target) return
+            target.dependsOn = target.dependsOn.filter((d) => d !== from)
+            target.updatedAt = Date.now()
+            this.cb.onChange()
+            this.render()
+          },
+          onNotice: (msg) => this.showNotice(msg, 'warn')
+        })
+      )
+      return
+    }
     for (const col of BOARD_COLUMNS) {
       const colCards = this.cards.filter((c) => c.column === col.id)
       const sec = document.createElement('section')
@@ -369,13 +452,14 @@ export class BoardOverlay {
         sec.classList.remove('drag-over')
         const cardId = this.draggingId || e.dataTransfer?.getData('text/plain') || ''
         this.draggingId = null
+        this.colsEl.classList.remove('is-dragging')
         if (cardId) this.moveCard(cardId, col.id)
       })
 
       if (colCards.length === 0) {
         const empty = document.createElement('div')
         empty.className = 'b-empty'
-        empty.textContent = col.id === 'backlog' ? '點上方「＋ 貼新便條」或「批次匯入」' : '將便利貼拖曳貼至此區'
+        empty.textContent = col.id === 'backlog' ? '從下方便利貼本撕一張貼上來' : '將便利貼拖曳貼至此區'
         list.append(empty)
       } else {
         colCards.forEach((card, idx) => {
@@ -409,11 +493,13 @@ export class BoardOverlay {
 
     el.addEventListener('dragstart', (e) => {
       this.draggingId = card.id
+      this.colsEl.classList.add('is-dragging')
       el.classList.add('dragging')
       e.dataTransfer?.setData('text/plain', card.id)
     })
     el.addEventListener('dragend', () => {
       this.draggingId = null
+      this.colsEl.classList.remove('is-dragging')
       el.classList.remove('dragging')
     })
     el.addEventListener('click', (e) => {
@@ -636,6 +722,7 @@ export class BoardOverlay {
     if (target === 'backlog') {
       card.pickupState = 'idle'
       card.pickupError = undefined
+      card.autoStart = false // 拖回待命 = 取消自動啟動，避免被立刻重新排入
     } else if (target === 'ready') {
       card.reviewStatus = null
       this.cb.onMoveToReady(card)
@@ -982,6 +1069,8 @@ export class BoardOverlay {
     this.setPromptPreview(false)
     this.fColumn.value = card.column
     this.fFiles.value = card.targetFiles.join('\n')
+    this.fAutoStart.checked = card.autoStart === true
+    this.fAutoAccept.checked = card.autoAccept === true
     this.renderAgentSelect(card.agent)
 
     // 渲染相依卡片勾選清單
@@ -1001,6 +1090,11 @@ export class BoardOverlay {
         chk.type = 'checkbox'
         chk.value = other.id
         chk.checked = card.dependsOn.includes(other.id)
+        // 勾了會形成環（對方直接或間接依賴本卡）就禁用
+        if (!chk.checked && wouldCreateCycle(this.cards, card.id, other.id)) {
+          chk.disabled = true
+          lbl.title = '會形成循環相依'
+        }
         const idBadge = document.createElement('span')
         idBadge.className = 'b-dep-id'
         idBadge.textContent = other.id
@@ -1386,7 +1480,10 @@ export class BoardOverlay {
     card.model = this.fModel.value === '__custom__' ? this.fModelCustom.value.trim() : this.fModel.value
     card.effort = this.fEffort.value
     card.targetFiles = files
-    card.dependsOn = deps
+    const without = this.cards.map((c) => (c.id === card.id ? { ...c, dependsOn: [] } : c))
+    card.dependsOn = deps.filter((d) => !wouldCreateCycle(without, card.id, d))
+    card.autoStart = this.fAutoStart.checked
+    card.autoAccept = this.fAutoAccept.checked
 
     // 指定或修正專案
     const pickedProject = this.fProject.value.trim()

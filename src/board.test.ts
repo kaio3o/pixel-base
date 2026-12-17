@@ -6,7 +6,11 @@ import {
   getTargetFileConflicts,
   parseBatchJson,
   parseWorkspaceCreated,
+  planWorktree,
   renderMarkdown,
+  runnable,
+  topoLevels,
+  wouldCreateCycle,
   sanitizeBoardState,
   syncCardWithOrca,
   syncWorkspaceCardWithOrca,
@@ -266,5 +270,38 @@ describe('任務白板核心邏輯', () => {
     })
     assert.deepEqual(res.models, ['claude-sonnet-4-6', 'claude-opus-4-6'])
     assert.deepEqual(res.efforts, ['low', 'medium', 'high'])
+  })
+
+  const mk = (id: string, deps: string[] = [], extra: Record<string, unknown> = {}): any => ({
+    id, title: id, prompt: '', agent: 'claude', model: '', effort: '', parallel: true, dependsOn: deps,
+    targetFiles: [], column: 'backlog', pickupState: 'idle', reviewStatus: null, createdAt: 0, updatedAt: 0, ...extra
+  })
+
+  it('DAG：環偵測、分層、自動啟動', () => {
+    const cards = [mk('A'), mk('B', ['A']), mk('C', ['A', 'B'], { autoStart: true })]
+    assert.equal(wouldCreateCycle(cards, 'A', 'C'), true)
+    assert.equal(wouldCreateCycle(cards, 'A', 'A'), true)
+    assert.equal(wouldCreateCycle(cards, 'C', 'A'), false)
+    assert.deepEqual([...topoLevels(cards)], [['A', 0], ['B', 1], ['C', 2]])
+    assert.deepEqual(runnable(cards), [])
+    cards[0].column = 'done'
+    cards[1].column = 'done'
+    assert.deepEqual(runnable(cards).map((c) => c.id), ['C'])
+  })
+
+  it('DAG：worktree 策略（串行沿用、分叉/匯合新建）', () => {
+    const a = mk('A', [], { workspaceId: 'w1', branch: 'ba' })
+    const b = mk('B', ['A'])
+    assert.equal(planWorktree(b, [a, b]).kind, 'inherit')
+    const c = mk('C', ['A'])
+    assert.deepEqual(planWorktree(b, [a, b, c]), { kind: 'new', baseBranch: 'ba', mergeBranches: [] })
+    const x = mk('X', [], { branch: 'bx' })
+    const j = mk('J', ['A', 'X'])
+    assert.deepEqual(planWorktree(j, [a, x, j]), { kind: 'new', baseBranch: 'ba', mergeBranches: ['bx'] })
+  })
+
+  it('匯入 JSON 時丟棄會成環的相依', () => {
+    const { cards } = parseBatchJson('[{"id":"P","depends_on":["Q"]},{"id":"Q","depends_on":["P"]}]', [])
+    assert.deepEqual(cards.map((c) => c.dependsOn), [[], ['P']])
   })
 })
